@@ -29,13 +29,13 @@ test('normal parentheses, actual animal descriptions, emotes, code and quoted ex
     '把间隔调到30（单位是秒）就行', '这个结论（仅供参考）还需要核实', '尾巴长是这类动物的特征',
     '这个称号叫（微笑刺客）', 'return f(x)', '`（尾巴打个招呼）` 是不合适的写法',
     '> （甩甩尾巴）\n这种旁白显得突兀', '```text\n（歪头）\n```\n这段是反例',
-    '**认真看**这个参数', '(๑•̀ㅂ•́)و✧', '这个好[微笑]', '[鼓掌]', '[害羞]', '[偷笑]', '[撇嘴]', '[捂脸]', '[委屈]',
+    '**认真看**这个参数', '(๑•̀ㅂ•́)و✧', '这个好[微笑]', '[鼓掌]', '[害羞]', '[偷笑]', '[撇嘴]', '[捂脸]', '[委屈]', '[大笑]',
     '字幕里那个“（叹气）”写得也太刻意了', '这里应当输出「（叹气）」这几个字', '普通正文', '']) {
     assert.deepEqual(commentExpressionCheck(body), { ok: true }, body)
   }
   assert.equal(commentExpressionCheck('（叉腰）').ok, false)
   assert.equal(commentExpressionCheck('普通正文').ok, true, 'regex checks must not leak state between calls')
-  for (const emote of ['微笑', '鼓掌', '害羞', '偷笑', '撇嘴', '捂脸', '委屈']) {
+  for (const emote of ['微笑', '鼓掌', '害羞', '偷笑', '撇嘴', '捂脸', '委屈', '大笑']) {
     assert.equal(commentQuality(`这个好[${emote}]`).ok, true, emote)
   }
 })
@@ -47,10 +47,14 @@ test('current prompt applies comment format to every persona but keeps the defau
     if (persona) {
       assert.ok(prompt.includes(persona))
       assert.doesNotMatch(prompt, /贴吧老哥|聪明、贪吃|嘴硬心软/)
-    } else assert.match(prompt, /贴吧老哥.*\[doge\]/)
+    } else {
+      assert.match(prompt, /贴吧老哥/)
+      assert.match(prompt, /\[doge\]/)
+    }
   }
   assert.ok(DAFEIYU_REPLY_GUIDE.includes(COMMENT_EXPRESSION_GUIDE))
-  assert.match(DAFEIYU_REPLY_GUIDE, /不每条都带.*严肃求助/)
+  assert.match(DAFEIYU_REPLY_GUIDE, /最多一个.*严肃求助/)
+  assert.match(DAFEIYU_REPLY_GUIDE, /角度尽量刁钻/)
   assert.match(COMMENT_EXPRESSION_GUIDE, /只约束评论区正文.*不扩展到会话闲聊、私信、动态正文或视频脚本/)
 })
 

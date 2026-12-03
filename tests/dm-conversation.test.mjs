@@ -9,11 +9,11 @@ import { dayKey } from '../lib/state.mjs'
 
 const UID = '123', SEQ = '1234567890123456789'
 const incoming = (extra = {}) => ({ uid: UID, msg_seqno: SEQ, is_follow: true, days_ago: 0, ...extra })
-async function fixture(run, { permission = true } = {}) {
+async function fixture(run, { permission = true, followedOnly = true, ageDays = 3 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'fish-dm-conversation-')), home = join(root, 'bili-duty')
   mkdirSync(home)
   writeFileSync(join(home, 'config.json'), JSON.stringify({ autoReplyDm: permission,
-    dmReplyFollowedOnly: true, dmReplyMaxAgeDays: 3, learnAutoReview: false, reportLevel: 'off', idleChatter: false }))
+    dmReplyFollowedOnly: followedOnly, dmReplyMaxAgeDays: ageDays, learnAutoReview: false, reportLevel: 'off', idleChatter: false }))
   const stateFile = join(home, 'state.json'), today = dayKey()
   writeFileSync(stateFile, JSON.stringify({ day: today, unrelated: 'keep', dmPerUser: { [UID]: { day: today, n: 3 } } }))
   const tools = new Map(), cleanups = [], calls = []
@@ -99,3 +99,14 @@ test('fresh incoming messages still require the manual auto-reply permission', a
   assert.equal(result.blocked, true)
   assert.equal(f.calls.length, 0)
 }, { permission: false }))
+
+test('unfollowed strangers are replyable when the followed-only policy is off', async () => fixture(async f => {
+  f.inbox([incoming({ is_follow: false })])
+  const inbox = await f.execute('bili_dm_inbox')
+  assert.equal(inbox.items[0].can_reply, true)
+  assert.equal(inbox.items[0].skip_reason, '')
+  const sent = await f.execute('bili_dm_reply', { uid: UID, msg_seqno: SEQ, text: '陌生人来信也可以正常接一句。' })
+  assert.equal(sent.ok, true)
+  assert.equal(f.calls.filter(row => row.name === 'bili_send_message').length, 1)
+  assert.equal(f.state().dmPerUser[UID].n, 4)
+}, { followedOnly: false, ageDays: 0 }))

@@ -14,6 +14,7 @@ const fixture = fn => {
 
 test('default policy keeps old and unfamiliar human messages; explicit filters remain available', () => {
   assert.equal(dmSkipReason(incoming(), {}), '')
+  assert.equal(dmSkipReason(incoming(), { dmReplyFollowedOnly: false }), '')
   assert.match(dmSkipReason(incoming(), { dmReplyFollowedOnly: true }), /没关注/)
   assert.match(dmSkipReason(incoming(), { dmReplyMaxAgeDays: 3 }), /回复范围/)
   assert.equal(dmSkipReason(incoming(), { dmReplyMaxAgeDays: 0 }), '')

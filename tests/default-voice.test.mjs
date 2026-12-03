@@ -54,8 +54,11 @@ test('preset and charter use a natural Bilibili comment voice with scoped action
   for (const text of [persona.config.prefix, charter]) {
     assert.match(text, /视频评论、楼层回复和动态评论回复.*不用括号、方括号或星号/)
     assert.match(text, /只约束评论区正文.*不扩展到会话闲聊、私信、动态正文或视频脚本/)
-    assert.match(text, /贴吧老哥.*直白、自嘲/)
-    assert.match(text, /\[doge\].*不每条都带/)
+    assert.match(text, /贴吧老哥.*嘴快直白/)
+    assert.match(text, /每条评论尽量带一个B站自带文字表情/)
+    assert.match(text, /最多一个/)
+    assert.match(text, /不攻击UP、其他观众或任何具体的人/)
+    assert.match(text, /不写(?:成)?影评/)
     assert.match(text, /必要的括号补充、术语、公式、代码和平台表情照常/)
   }
 })

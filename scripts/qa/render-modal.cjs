@@ -939,7 +939,8 @@ const tick = () => new Promise((r) => setImmediate(r))
     const followDeep = followIdx < 0 ? [] : subtreeOf(followIdx)
     ok('已关注用户筛选使用统一 Switch', followDeep.some((e) => e.tag === 'button' && 'data-bd-sw' in e.props))
     ok('且默认开着（data-on 有值）', followDeep.some((e) => e.tag === 'button' && 'data-bd-sw' in e.props && e.props['data-on'] !== undefined))
-    ok('私信时效限制保留3天说明', /仅处理 3 天内的消息/.test(speechText))
+    ok('私信时效说明与宿主默认一致（0 = 不按天数限制）', /默认不按天数限制旧消息/.test(speechText))
+    ok('关闭仅关注限制时明确陌生人私信也会回', speechText.includes('关闭后陌生人的新私信也会正常回复'))
   }
 
   if (SCENARIO === 'normal') {

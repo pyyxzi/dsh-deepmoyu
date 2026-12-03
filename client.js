@@ -40,8 +40,8 @@ window.__ModuleLoader__.load({
 
     /* 私信「晾太久就不回了」的天数 —— 跟宿主 `lib/dm.mjs` 的 `DM_STALE_DAYS` 必须一致。
      * client bundle 不是 ESM（见文件头），没法 import 那个模块，所以在这里再钉一个常量；
-     * 断言脚本（devtools/render-panel.cjs）会核对文案里出现的数字，改一处漏一处会被抓出来。 */
-    const DM_STALE_DAYS = 3
+     * 0 = 默认不按天数限制（2026-12-03 对齐宿主；旧值 3 会让设置页误报“仅处理 3 天内”）。 */
+    const DM_STALE_DAYS = 0
 
     /* 🪞 她自己那本账的四节（跟宿主 `lib/persona.mjs` 的 SOUL_SECTIONS 一一对应）。
      * client bundle 不是 ESM，import 不了，所以在这里再钉一份；只用来显示与清空。 */
@@ -4312,11 +4312,11 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           }),
           sw('autoReplyDm') ? h('div', { 'data-bd-sub': '' },
             h('div', { 'data-bd-note': '' },
-              `无固定每日条数上限；同一条私信只回复一次，仅处理 ${DM_STALE_DAYS} 天内的消息。`),
+              `无固定每日条数上限；同一条私信只回复一次，${DM_STALE_DAYS > 0 ? `仅处理 ${DM_STALE_DAYS} 天内的消息。` : '默认不按天数限制旧消息。'}`),
             h('div', { 'data-bd-row': '' },
               h('div', { 'data-bd-grow': '' },
                 h('div', { 'data-bd-label': '' }, '仅回复已关注的用户'),
-                h('div', { 'data-bd-note': '' }, '开启后，仅回复账号已关注的用户；关闭后可处理其他用户的新私信。')),
+                h('div', { 'data-bd-note': '' }, '开启后，仅回复账号已关注的用户；关闭后陌生人的新私信也会正常回复。')),
               h(Switch, {
                 on: Boolean(sw('dmReplyFollowedOnly')), label: '仅回复已关注的用户', disabled: Boolean(busy),
                 onChange: (v) => patch({ dmReplyFollowedOnly: v }, '仅回复已关注的用户'),
