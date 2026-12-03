@@ -8,13 +8,30 @@ import { Worker } from 'node:worker_threads'
 const root = mkdtempSync(join(tmpdir(), 'fish-sticker-review-')), builtin = join(root, 'builtin')
 mkdirSync(builtin)
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP8r+DAwMDAxAAGABFdAWPYSWFdAAAAAElFTkSuQmCC', 'base64')
+const crc32 = bytes => { let crc = 0xffffffff; for (const byte of bytes) { crc ^= byte; for (let bit = 0; bit < 8; bit++) crc = crc & 1 ? 0xedb88320 ^ (crc >>> 1) : crc >>> 1 }; return (crc ^ 0xffffffff) >>> 0 }
+const withPngText = value => {
+  const type = Buffer.from('tEXt'), data = Buffer.from(`Comment\0${value}`), crc = Buffer.alloc(4), length = Buffer.alloc(4)
+  length.writeUInt32BE(data.length); crc.writeUInt32BE(crc32(Buffer.concat([type, data])))
+  return Buffer.concat([png.subarray(0, -12), length, type, data, crc, png.subarray(-12)])
+}
 const gif = Buffer.from('R0lGODdhAgACAIEAABQ8eAAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7', 'base64')
 const webp = Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQnlIUr/+BiOh/AAA=', 'base64')
 const builtinBytes = Buffer.from('R0lGODdhAgACAIEAAP8gQAAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7', 'base64')
 writeFileSync(join(builtin, '内置.gif'), builtinBytes)
 const priorBuiltin = process.env.DAFEIYU_STICKER_DIR
 process.env.DAFEIYU_STICKER_DIR = builtin
-const { collectSticker, uploadSticker, listStickers, resolveSticker, readStickerImage, approveSticker, rejectSticker, forgetSticker } = await import('../lib/sticker.mjs')
+const stickerLib = await import('../lib/sticker.mjs')
+const passReview = async ({ fmt }) => ({ ok: true, suitable: true, source: 'model', score: 80, meaning: '合成表情', contexts: ['测试场景'], emotions: ['中性'], tags: ['测试', fmt] })
+const passJudge = async ({ fmt }) => passReview({ fmt })
+const collectSticker = (dir, options = {}) => {
+  const out = { ...options, review: options.review || passReview }
+  if (Object.getOwnPropertyDescriptor(options, 'stickerReview')?.get) Object.defineProperty(out, 'stickerReview', {
+    enumerable: true, configurable: true, get: () => options.stickerReview,
+  })
+  return stickerLib.collectSticker(dir, out)
+}
+const uploadSticker = (dir, options = {}) => stickerLib.uploadSticker(dir, { ...options, review: options.review || passReview })
+const { listStickers, resolveSticker, readStickerImage, approveSticker, rejectSticker, forgetSticker } = stickerLib
 const { createStickerAutomation, STICKER_DEFAULTS, stickerSettings } = await import('../lib/sticker-automation.mjs')
 const { withFileLockSync } = await import('../lib/record-storage.mjs')
 const lookupImpl = async () => [{ address: '8.8.8.8', family: 4 }]
@@ -37,6 +54,8 @@ const { parentPort, workerData } = require('node:worker_threads')
 void (async () => {
   const library = await import(workerData.library)
   const options = workerData.options
+  options.review = async ({ fmt }) => ({ ok: true, suitable: true, source: 'model', score: 80,
+    meaning: '合成表情', contexts: ['测试场景'], emotions: ['中性'], tags: ['测试', fmt] })
   if (workerData.liveReview) {
     const fs = require('node:fs'), path = require('node:path'), stage = new Int32Array(workerData.stage)
     const originalOpen = fs.openSync, lock = path.join(workerData.dir, 'state.json.lock')
@@ -50,9 +69,9 @@ void (async () => {
     } })
   }
   parentPort.postMessage({ ready: true })
-  parentPort.once('message', () => {
+  parentPort.once('message', async () => {
     const result = workerData.action === 'upload'
-      ? library.uploadSticker(workerData.dir, options)
+      ? await library.uploadSticker(workerData.dir, options)
       : library[workerData.action](workerData.dir, workerData.name, options)
     parentPort.postMessage({ result })
   })
@@ -96,7 +115,7 @@ test('review collection preserves provenance, lists pending explicitly and block
   const pending = listStickers(dir, { status: 'pending' })
   assert.equal(pending.length, 1); assert.equal(pending[0].name, '待审远程'); assert.equal(pending[0].status, 'pending')
   assert.equal(pending[0].sourceUrl, added.sourceUrl); assert.equal(pending[0].bvid, 'BV1234567890')
-  assert.deepEqual(pending[0].tags, ['开心'])
+  assert.equal(pending[0].tags.includes('开心'), true)
   assert.equal(listStickers(dir, { status: 'all' }).length, 2)
   assert.equal(listStickers(dir, { status: 'unknown' }).length, 0)
   for (const input of ['待审远程', '待审远程.png', added.file]) for (const options of [{}, { status: 'all' }, { status: 'pending', source: 'collected', shadow: false }]) assert.equal(resolveSticker(dir, input, options), '')
@@ -116,8 +135,8 @@ test('review collection preserves provenance, lists pending explicitly and block
   assert.equal(stateOf(dir).tokensTotal, 777)
 })
 
-test('manual approval checks the displayed content then makes pending entries sendable without losing metadata', () => {
-  const dir = home(), added = upload(dir, '批准图', png, { description: '保留说明', tags: ['高兴'], filename: 'picked.png' })
+test('manual approval checks the displayed content then makes pending entries sendable without losing metadata', async () => {
+  const dir = home(), added = await upload(dir, '批准图', png, { description: '保留说明', tags: ['高兴'], filename: 'picked.png' })
   assert.equal(added.status, 'pending')
   const before = stateOf(dir).stickers.批准图
   const approved = approveSticker(dir, '批准图', { expectedHash: added.hash })
@@ -136,30 +155,33 @@ test('manual approval checks the displayed content then makes pending entries se
 })
 
 test('manual rejection frees capacity and content dedupe while installed and approved entries remain usable', async () => {
-  const dir = home(), added = upload(dir, '拒绝图', png, { capacity: 1 })
-  assert.equal(upload(dir, '重复图').duplicate, true)
-  assert.equal(upload(dir, '另一张', gif, { capacity: 1 }).code, 'STICKER_CAPACITY')
+  const dir = home(), added = await upload(dir, '拒绝图', png, { capacity: 1 })
+  assert.equal((await upload(dir, '重复图')).duplicate, true)
+  assert.equal((await upload(dir, '另一张', gif, { capacity: 1 })).code, 'STICKER_GIF_UNSUPPORTED')
   const rejected = rejectSticker(dir, added.name, { expectedHash: added.hash })
   assert.equal(rejected.ok, true); assert.equal(rejected.rejected, added.name)
   assert.equal(existsSync(added.file), false); assert.deepEqual(stateOf(dir).stickers, {})
   assert.equal(stateOf(dir).tokensTotal, 777); assert.deepEqual(stateOf(dir).unrelated, { retained: true })
   assert.equal(rejectSticker(dir, added.name).code, 'STICKER_NOT_FOUND')
-  assert.equal(upload(dir, '新图', png, { capacity: 1, stickerReview: false }).status, 'approved')
+  assert.equal((await upload(dir, '新图', png, { capacity: 1, stickerReview: false })).status, 'approved')
   assert.equal(resolveSticker(dir, '新图'), join(dir, 'stickers', '新图.png'))
-  assert.equal((await collectSticker(dir, { name: '库内别名', path: '内置', stickerReview: true })).ok, true)
+  const staticBuiltin = join(builtin, '临时静态.png'), alternate = withPngText('alternate')
+  writeFileSync(staticBuiltin, alternate)
+  try { assert.equal((await collectSticker(dir, { name: '库内别名', path: '临时静态', stickerReview: true })).ok, true) }
+  finally { rmSync(staticBuiltin, { force: true }) }
   assert.equal(resolveSticker(dir, '库内别名'), '')
   assert.equal(forgetSticker(dir, '库内别名').ok, true, 'existing manual forget also works for pending entries')
 })
 
-test('missing legacy status stays approved, and disabling review only changes later additions', () => {
-  const dir = home(), legacy = upload(dir, '旧图', png, { stickerReview: false })
+test('missing legacy status stays approved, and disabling review only changes later additions', async () => {
+  const dir = home(), legacy = await upload(dir, '旧图', png, { stickerReview: false })
   const state = stateOf(dir)
   delete state.stickers.旧图.status
   writeFileSync(join(dir, 'state.json'), JSON.stringify(state))
   assert.equal(listStickers(dir, { source: 'collected' })[0].status, 'approved')
   assert.equal(resolveSticker(dir, '旧图', { stickerReview: true }), legacy.file)
-  const pending = upload(dir, '仍待审', gif)
-  const direct = upload(dir, '直接可用', webp, { stickerReview: false })
+  const pending = await upload(dir, '仍待审', withPngText('pending'))
+  const direct = await upload(dir, '直接可用', withPngText('direct'), { stickerReview: false })
   assert.equal(pending.status, 'pending'); assert.equal(direct.status, 'approved')
   assert.equal(resolveSticker(dir, pending.name, { stickerReview: false }), '')
   assert.equal(resolveSticker(dir, direct.name), direct.file)
@@ -167,8 +189,8 @@ test('missing legacy status stays approved, and disabling review only changes la
   assert.deepEqual(listStickers(dir, { status: 'pending' }).map(item => item.name), ['仍待审'])
 })
 
-test('stale decisions, changed image bytes, invalid names and malicious ledger paths fail closed', () => {
-  const dir = home(), added = upload(dir)
+test('stale decisions, changed image bytes, invalid names and malicious ledger paths fail closed', async () => {
+  const dir = home(), added = await upload(dir)
   assert.equal(approveSticker(dir, added.name, { expectedHash: '0'.repeat(64) }).code, 'STICKER_REVIEW_CHANGED')
   assert.equal(rejectSticker(dir, added.name, { expectedHash: 'bad' }).code, 'STICKER_INPUT')
   for (const value of ['../待审图', '..\\待审图', 'con', '__proto__', {}]) assert.equal(approveSticker(dir, value).code, 'STICKER_INPUT')
@@ -187,8 +209,8 @@ test('stale decisions, changed image bytes, invalid names and malicious ledger p
   assert.equal(readFileSync(join(dir, 'state.json'), 'utf8'), '{broken')
 })
 
-test('pending aliases and unknown explicit states cannot be resolved through approved names, paths or builtin fallback', () => {
-  const dir = home(), added = upload(dir)
+test('pending aliases and unknown explicit states cannot be resolved through approved names, paths or builtin fallback', async () => {
+  const dir = home(), added = await upload(dir)
   const state = stateOf(dir)
   state.stickers.批准别名 = { ...state.stickers.待审图, status: 'approved' }
   state.stickers.内置 = { ...state.stickers.待审图, status: 'unexpected' }
@@ -201,8 +223,8 @@ test('pending aliases and unknown explicit states cannot be resolved through app
   assert.equal(existsSync(added.file), true, 'rejecting one alias must not delete another entry’s file')
 })
 
-test('case-insensitive pending file/name aliases stay blocked on Windows', { skip: process.platform !== 'win32' }, () => {
-  const dir = home(), added = upload(dir, 'CasePending')
+test('case-insensitive pending file/name aliases stay blocked on Windows', { skip: process.platform !== 'win32' }, async () => {
+  const dir = home(), added = await upload(dir, 'CasePending')
   const state = stateOf(dir)
   state.stickers.CaseAlias = { ...state.stickers.CasePending, file: 'CASEPENDING.PNG', status: 'approved' }
   state.stickers.casepending = { ...state.stickers.CasePending, file: 'CaseOther.png', status: 'approved' }
@@ -215,7 +237,7 @@ test('case-insensitive pending file/name aliases stay blocked on Windows', { ski
 })
 
 test('cross-thread writers serialize competing approvals, content duplicates and capacity without losing state', async () => {
-  const dir = home(), added = upload(dir, '并行审核')
+  const dir = home(), added = await upload(dir, '并行审核')
   const approvals = await raceWriters([
     { dir, action: 'approveSticker', name: added.name, options: { expectedHash: added.hash } },
     { dir, action: 'approveSticker', name: added.name, options: { expectedHash: added.hash } },
@@ -223,16 +245,17 @@ test('cross-thread writers serialize competing approvals, content duplicates and
   assert.equal(approvals.filter(item => item.ok).length, 1)
   assert.equal(approvals.filter(item => item.code === 'STICKER_NOT_PENDING').length, 1)
   assert.equal(stateOf(dir).stickers.并行审核.status, 'approved')
-  const duplicates = await raceWriters(['并行图一', '并行图二'].map(name => ({ dir, action: 'upload', options: { name, dataBase64: gif.toString('base64'), stickerReview: true } })))
+  const duplicateHome = home()
+  const duplicates = await raceWriters(['并行图一', '并行图二'].map(name => ({ dir: duplicateHome, action: 'upload', options: { name, dataBase64: png.toString('base64'), stickerReview: true } })))
   assert.equal(duplicates.filter(item => item.ok).length, 1)
   assert.equal(duplicates.filter(item => item.code === 'STICKER_DUPLICATE').length, 1)
   const another = home()
-  const capped = await raceWriters([png, gif].map((bytes, index) => ({ dir: another, action: 'upload', options: { name: '并行容量' + index, dataBase64: bytes.toString('base64'), stickerReview: true, capacity: 1 } })))
+  const capped = await raceWriters([png, withPngText('capacity')].map((bytes, index) => ({ dir: another, action: 'upload', options: { name: '并行容量' + index, dataBase64: bytes.toString('base64'), stickerReview: true, capacity: 1 } })))
   assert.equal(capped.filter(item => item.ok).length, 1)
   assert.equal(capped.filter(item => item.code === 'STICKER_CAPACITY').length, 1)
   assert.equal(listStickers(another, { status: 'pending' }).length, 1)
   assert.equal(readdirSync(join(another, 'stickers')).length, 1)
-  for (const target of [dir, another]) { assert.equal(stateOf(target).tokensTotal, 777); assert.deepEqual(stateOf(target).unrelated, { retained: true }) }
+  for (const target of [dir, duplicateHome, another]) { assert.equal(stateOf(target).tokensTotal, 777); assert.deepEqual(stateOf(target).unrelated, { retained: true }) }
 })
 
 test('upload reads the review switch after acquiring a contended state lock in both directions', async () => {
@@ -268,10 +291,14 @@ test('upload reads the review switch after acquiring a contended state lock in b
 })
 
 test('commit-time merge keeps reviews during concurrent downloads and pending entries consume capacity', async () => {
-  const dir = home(), pending = upload(dir, '审核中')
+  const dir = home(), pending = await upload(dir, '审核中')
   let release, started
   const begun = new Promise(resolve => { started = resolve })
-  const downloading = remote(dir, '同时下载', gif, { fetchImpl: async () => { started(); return new Promise(resolve => { release = () => resolve(new Response(gif)) }) } })
+  const downloadedBytes = withPngText('download')
+  const downloading = remote(dir, '同时下载', downloadedBytes, { fetchImpl: async () => {
+    started()
+    return new Promise(resolve => { release = () => resolve(new Response(downloadedBytes)) })
+  } })
   await begun
   assert.equal(approveSticker(dir, pending.name).ok, true)
   const state = stateOf(dir); state.anotherWriter = 42; writeFileSync(join(dir, 'state.json'), JSON.stringify(state))
@@ -282,12 +309,16 @@ test('commit-time merge keeps reviews during concurrent downloads and pending en
   assert.equal(rejectSticker(dir, added.name).ok, true)
   let releaseOther, otherStarted
   const otherBegun = new Promise(resolve => { otherStarted = resolve })
-  const capped = remote(dir, '抢最后位置', webp, { capacity: 2, fetchImpl: async () => { otherStarted(); return new Promise(resolve => { releaseOther = () => resolve(new Response(webp)) }) } })
+  const cappedBytes = withPngText('full-capacity')
+  const capped = remote(dir, '抢最后位置', cappedBytes, { capacity: 2, fetchImpl: async () => {
+    otherStarted()
+    return new Promise(resolve => { releaseOther = () => resolve(new Response(cappedBytes)) })
+  } })
   await otherBegun
-  assert.equal(upload(dir, '占据位置', gif, { capacity: 2 }).ok, true)
+  assert.equal((await upload(dir, '占据位置', withPngText('occupy'), { capacity: 2 })).ok, true)
   releaseOther()
   assert.equal((await capped).code, 'STICKER_CAPACITY')
-  assert.deepEqual(readdirSync(join(dir, 'stickers')).sort(), ['占据位置.gif', '审核中.png'].sort())
+  assert.deepEqual(readdirSync(join(dir, 'stickers')).sort(), ['占据位置.png', '审核中.png'].sort())
   assert.equal(stateOf(dir).tokensTotal, 777)
 })
 
@@ -295,8 +326,12 @@ test('automatic collection forwards live review config at commit and does not re
   const dir = home(), events = []
   let cfg = { ...collectionCfg, stickerReview: false }, release, started
   const begun = new Promise(resolve => { started = resolve })
-  const auto = createStickerAutomation({ stateDir: dir, getConfig: () => cfg, random: () => 0,
-    collect: (stateDir, options) => collectSticker(stateDir, Object.assign(options, { lookupImpl, fetchImpl: async () => { started(); return new Promise(resolve => { release = () => resolve(new Response(png)) }) } })),
+  const auto = createStickerAutomation({ stateDir: dir, getConfig: () => cfg, random: () => 0, judge: passJudge,
+    collect: (stateDir, options) => {
+      options.lookupImpl = lookupImpl
+      options.fetchImpl = async () => { started(); return new Promise(resolve => { release = () => resolve(new Response(png)) }) }
+      return collectSticker(stateDir, options)
+    },
     onEvent: (kind, value) => events.push({ kind, value }) })
   try {
     assert.equal(auto.offer(comments('first'), 'BV1234567890').queued, 1)
@@ -310,8 +345,8 @@ test('automatic collection forwards live review config at commit and does not re
   } finally { auto.stop() }
 })
 
-test('automation uses approved-only listing, skips gif (49044) and never reserves a pending image even from a broad custom list', () => {
-  const dir = home(), added = upload(dir, '待审自动图')
+test('automation uses approved-only listing, skips gif (49044) and never reserves a pending image even from a broad custom list', async () => {
+  const dir = home(), added = await upload(dir, '待审自动图')
   const auto = createStickerAutomation({ stateDir: dir, getConfig: () => sendingCfg, random: () => 0 })
   try {
     // 2026-11-07（49044 实测）：内置图这张是 gif —— 自动配图不再抽 gif，库里只剩 gif 时空手而回
@@ -332,7 +367,7 @@ test('review-enabled automation still cancels queued and inflight work and accep
   const dir = home(), queued = new AbortController(), inflight = new AbortController()
   let requests = 0, started
   const begun = new Promise(resolve => { started = resolve })
-  const auto = createStickerAutomation({ stateDir: dir, getConfig: () => collectionCfg, random: () => 0,
+  const auto = createStickerAutomation({ stateDir: dir, getConfig: () => collectionCfg, random: () => 0, judge: passJudge,
     collect: (stateDir, options) => collectSticker(stateDir, Object.assign(options, { lookupImpl, fetchImpl: async () => {
       requests++
       if (requests === 1) { started(); return new Promise(() => {}) }

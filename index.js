@@ -30,15 +30,26 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { McpClient } from './lib/mcp.mjs'
+import { createMcpManager } from './lib/mcp-manager.mjs'
+import { createInboxStore } from './lib/inbox.mjs'
+import { createSocialWorker } from './lib/social-worker.mjs'
+import { createRelationshipMemory } from './lib/relationship-memory.mjs'
+import { createContentModel } from './lib/content-model.mjs'
+import { createDailyJournalService } from './lib/daily-journal.mjs'
+import { createLearningPipeline } from './lib/learning-pipeline.mjs'
+import { shanghaiDay, validJournalDay } from './lib/content-evidence.mjs'
+import { createStickerReviewQueue } from './lib/sticker-review-queue.mjs'
 import { resolveSessionPreset, personaScope, isFeiyuGoal, characterPrompt, hasCustomPersona } from './lib/mode.mjs'
 import { createToolScopeRegistry } from './lib/tool-scope.mjs'
 import { buildFeiyuObjective, buildLiveBrief, buildStableBrief, buildLiveSnapshot, browsingChatGuide, MOMENT_OPENING_KEEP, interactionStyleGuide } from './lib/prompts.mjs'
+import { createConversationProgress } from './lib/conversation-progress.mjs'
 import { BROWSE_DEFAULTS, BROWSE_LIMITS, clampBrowseSettings, validateBrowsePatch, snapshotBrowseSettings, filterBrowseCandidates, videoViewCount } from './lib/browse-preferences.mjs'
 import { createBrowseProgress, observeBrowseProgress, browseProgressBrief } from './lib/browse-progress.mjs'
 import { sessionContinuationDecision } from './lib/session-continuation.mjs'
 import { curiousChange, curiousSnapshot, curiousHint } from './lib/curiosity.mjs'
 import { RUN_DEFAULTS, RUN_LIMITS, migrateRunSettings, clampRunSettings, resolveRunOptions, scheduleRunDeadline, backgroundWindowActive, backgroundWindowEndAt, backgroundWindowLaunch } from './lib/run-settings.mjs'
-import { AUTOMATION_DEFAULTS, AUTOMATION_LIMITS, clampAutomationSettings, dailyScheduleStatus, markDailyStarted, releaseDailyStart } from './lib/automation.mjs'
+import { AUTOMATION_DEFAULTS, AUTOMATION_LIMITS, clampAutomationSettings, dailyScheduleStatus, markDailyStarted, finishDailyRun, renewDailyRun } from './lib/automation.mjs'
+import { createRuntimeLease, runtimeFailure, runtimeConfigurationKey, recoveryGate, recordRuntimeFailure, LEASE_TTL_MS, LEASE_HEARTBEAT_MS } from './lib/runtime-recovery.mjs'
 import { COMPANION_DEFAULTS, clampCompanionSettings, companionPolicy, companionPrompt, nextChatterAt } from './lib/companion.mjs'
 import { createPetSession } from './lib/pet-session.mjs'
 import { mutateLearningStateSync } from './lib/learn-store.mjs'
@@ -50,6 +61,7 @@ import { createBackgroundOutput } from './lib/background-output.mjs'
 import { openDirectory } from './lib/open-directory.mjs'
 import { inspectMainEnvironment, inspectAsrEnvironment, MAIN_PYTHON_RANGE, PYTHON_COMPATIBILITY_CHECK, MAIN_RUNTIME_CHECK, ASR_RUNTIME_CHECK } from './lib/python-env.mjs'
 import { appendActivityRecord, readActivityTail, rotateActivityLog, importActivityFile, importArchivedActivityChunk, captureMemorySnapshot, appendLearningRecord, readRecordEvents } from './lib/records.mjs'
+import { videoHistoryEventForTool, projectVideoHistory, renderDailyJournal, writeDailyJournal } from './lib/video-history.mjs'
 import { withFileLockSync, readJsonFileSync, atomicWriteFileSync } from './lib/record-storage.mjs'
 import { MEMORY_SOURCES, memoryCenterSnapshot, memoryFingerprint } from './lib/memory-center.mjs'
 import { normalizeId, optionalId, readableId, replyTargetId } from './lib/ids.mjs'
@@ -91,6 +103,9 @@ import {
 } from './lib/dup.mjs'
 // ✍️ 评论质量的**硬下限**（只判"有没有内容"，不判好不好）—— 2026-10-20 使用者要求「不能单纯为了哗众取宠」
 import { commentQuality, templateCheck, recentTexts, TEMPLATE_STREAK } from './lib/comment.mjs'
+import { createReplyHistory } from './lib/reply-history.mjs'
+import { createReadSnapshot, fileRevision } from './lib/read-snapshot.mjs'
+import { COMMENT_EXPRESSION_GUIDE, commentExpressionCheck } from './lib/comment-expression.mjs'
 // 🧠 口味本子：把自己发出去的评论和被赞数对上，算出哪种说话方式有人爱听 —— 2026-10-20 使用者要的
 import { tasteRemember, tasteApplyLikes, tasteStats, tasteDigest, tasteTop, tasteMirror, TASTE_MIN_N } from './lib/taste.mjs'
 // 🎓 自主学习：学到的先进待审队列，批准了才注入提示词 —— 2026-10-21 使用者第 2 条要求
@@ -98,6 +113,7 @@ import {
   learnAdd, learnDecide, learnForget, learnStats, learnList, learnInject, learnFeedback,
   asBook, readableLearningBook, jargonCandidates, LEARN_KINDS, LEARN_KIND_LABEL, LEARN_PENDING_MAX, LEARN_APPROVED_MAX,
 } from './lib/learn.mjs'
+import { approvedLearningKey, learningSummaryCacheHit, summarizeApprovedLearning, learningSummaryBlock, buildLearningContext } from './lib/learning-summary.mjs'
 // ⏱️ 出手的节奏（2026-10-21 使用者 m18802 第 1 条「评论不要太频繁，几分钟十几条会被判机器」）——
 //    最小间隔 + 随机抖动 + 滚动小时上限 + 连发刹车 + 风控冷却，全在 lib/pace.mjs 里算，
 //    这里只负责"发之前问一句、发成功记一笔、被风控记冷却"。
@@ -117,7 +133,7 @@ import { STICKER_DEFAULTS, STICKER_LIMITS, clampStickerSettings, stickerSettings
 import { judgeStickerCandidate } from './lib/sticker-judge.mjs'
 // 🧾 每轮任务的 token 账本（2026-10-27）：一次任务一条账 —— 会话精确计量、后台如实标"未计量"。
 import {
-  tokenTaskStart, tokenTaskUpdate, tokenTaskEnd, tokenLedgerSnapshot, clearTokenLedger, tokenTaskLabel,
+  tokenTaskStart, tokenTaskUpdate, tokenTaskEnd, tokenTaskHistory, tokenLedgerSnapshot, clearTokenLedger, tokenTaskLabel,
 } from './lib/tokens.mjs'
 
 // 🎬 「昨日冲浪报告」视频（2026-10-22 使用者要求）——
@@ -136,7 +152,7 @@ import { buildSevenDayRetrospective, buildRecoverySnapshot } from './lib/product
 import { promptVariableWarnings } from './lib/host-compat.mjs'
 
 export const name = 'dafeiyu'
-export const inject = ['webServer', 'tools', 'settings']
+export const inject = ['webServer', 'tools', 'settings', 'llm', 'attachments']
 
 /**
  * 🔴 每个字段都要 `.extra('volatile', true)`：DSH 的 settings.update() 只认 volatile 字段
@@ -170,6 +186,8 @@ export const Config = !z ? undefined : z.object({
   stickerReview: z.boolean().default(STICKER_DEFAULTS.stickerReview).extra('volatile', true),
   /** 收进库之前让模型判一次「这张当表情值不值得收」；关掉就只走本地词表，且不产生淘汰用的分数。 */
   stickerJudge: z.boolean().default(STICKER_DEFAULTS.stickerJudge).extra('volatile', true),
+  stickerAutoReview: z.boolean().default(true).extra('volatile', true),
+  stickerVisionModelId: z.string().default('').extra('volatile', true),
   /** ⭐ 私信投递：off=只发评论（现状）· only=只私信（完全不公开评论）· both=评论 + 私信 */
   dmMode: z.string().default('off').extra('volatile', true),
   /** ⭐ 私信发给谁的 UID（数字）。要在 dmMode 不是 off 时填 */
@@ -214,7 +232,10 @@ export const Config = !z ? undefined : z.object({
    *  这个键只为配置兼容留着（老 config.json 里可能还有它；直接删键会让宿主报未知字段）。 */
   dmReplyPerDay: z.natural().default(0).extra('volatile', true),
   /** 私信只回认识的人（关 = 谁都回；开 = 只回自己关注的人 —— 陌生人一律不理） */
-  dmReplyFollowedOnly: z.boolean().default(true).extra('volatile', true),
+  dmReplyFollowedOnly: z.boolean().default(false).extra('volatile', true),
+  dmReplyMaxAgeDays: z.natural().default(0).extra('volatile', true),
+  inboxAutoReply: z.boolean().default(true).extra('volatile', true),
+  inboxPollSeconds: z.natural().default(60).extra('volatile', true),
 
   /* ── 🐟 鲸鱼摸鱼模式（2026-10-20）──────────────────────────────────────────
    * 上面这些是老「后台定时刷」的设置，全部原样保留；下面这些是「在对话里刷」新增的。
@@ -336,6 +357,11 @@ export const Config = !z ? undefined : z.object({
   learnReviewBatchSize: z.natural().default(20).extra('volatile', true),
   learnReviewMinutes: z.natural().default(10).extra('volatile', true),
   learnReviewTokenBudget: z.natural().default(12000).extra('volatile', true),
+  learningAutoCollect: z.boolean().default(true).extra('volatile', true),
+  learningDailyBudget: z.natural().default(16000).extra('volatile', true),
+  learningIntervalSeconds: z.natural().default(60).extra('volatile', true),
+  journalEnabled: z.boolean().default(true).extra('volatile', true),
+  journalDailyBudget: z.natural().default(12000).extra('volatile', true),
 })
 
 /**
@@ -361,6 +387,10 @@ export function apply(ctx, config) {
     return myVer
   }
   const stateDir = stateDirOf(ctx)
+  let journalService = null, learningPipeline = null, socialWorker = null, contentModel = null, stickerReviewQueue = null
+  const inboxStore = createInboxStore(stateDir)
+  const replyHistory = createReplyHistory(stateDir)
+  const relationships = createRelationshipMemory(stateDir)
   /**
    * ⚠️ 2026-10-19（用户 `天文星球` 的截图）：装转写依赖时 uv 直接 exit 2 ——
    *   `error: Could not acquire lock / failed to open file C:\Users\AP\AppData\Local\uv\cache\.lock: 拒绝访问 (os error 5)`
@@ -467,8 +497,17 @@ export function apply(ctx, config) {
       actRing.push(saved.row)
       if (actRing.length > ACT_MAX) actRing.splice(0, actRing.length - ACT_MAX)
       actFileSize = -1
+      // The activity stream is operational history, never journal prose.
       return saved.row
     } catch (e) { log('活动记录未保存：' + String(e?.message ?? e)); return null }
+  }
+  const refreshDailyJournal = (date = dayKey()) => {
+    try {
+      return journalService?.tick({ day: date }) || { ok: true, skipped: true }
+    } catch (error) {
+      log(`每日冲浪简记更新失败（${date}）：${String(error?.message ?? error)}`)
+      return { ok: false, error: String(error?.message ?? error) }
+    }
   }
   /** Tail reads stay bounded even after a long-running background process. */
   const actSync = () => {
@@ -498,6 +537,7 @@ export function apply(ctx, config) {
   }
   importLegacyActivity()
   actSync()
+  refreshDailyJournal()
   const rotateActIfBig = (limit = 512 * 1024) => {
     try {
       const result = rotateActivityLog(stateDir, { limit })
@@ -592,7 +632,10 @@ export function apply(ctx, config) {
     perDay: 20, peakValley: false, noon: true, night: true, autoComment: false, sendReview: false, transcribe: false, asrModel: 'small',
     dmMode: 'off', dmUid: 0,
     keywords: [], commentPerRound: 1, mentionName: '', pythonPath: 'python', dshBin: '', headlessProfile: 'headless', overlayMcp: true, workspace: '', reportLevel: 'full', replyToComments: false, replyPerRound: 1,
-    autoReplyDm: false, dmReplyPerDay: 0, dmReplyFollowedOnly: true,
+    autoReplyDm: false, dmReplyPerDay: 0, dmReplyFollowedOnly: false, dmReplyMaxAgeDays: 0,
+    inboxAutoReply: true, inboxPollSeconds: 60,
+    learningAutoCollect: true, learningDailyBudget: 16000, learningIntervalSeconds: 60,
+    journalEnabled: true, journalDailyBudget: 12000,
     // 🐟 鲸鱼摸鱼模式（键必须和 Config 里的一模一样，normalize 是按 base 的键挑的）
     persona: '', focus: '', autoMoment: false, momentPerDay: 3, momentStyle: '随心情', interactionStyle: 'companion', modelId: '', tokenBudget: 0, totalTokenBudget: 0, maxRounds: RUN_DEFAULTS.sessionMaxRounds, mirrorDir: '', updateRegistry: '', updateMirror: true,
     // ⏱️ 出手节奏系数（1 = 标准；2 = 间隔翻倍；0.5 = 快一倍）—— 2026-10-21 使用者 m18802 第 1、2 条
@@ -657,6 +700,8 @@ export function apply(ctx, config) {
     perDay: [0, 100],            // 一天最多挑几条（使用者要 100）
     momentPerDay: [0, 50],       // 一天最多发几条说说
     dmReplyPerDay: [0, 50],      // 🚫 2026-10-21 退役：不再参与判据（只为配置兼容留着）
+    dmReplyMaxAgeDays: [0, 3650], inboxPollSeconds: [30, 3600],
+    learningDailyBudget: [0, 1000000], learningIntervalSeconds: [30, 3600], journalDailyBudget: [0, 1000000],
     maxRounds: [1, 1000],        // 最多刷几轮
     tokenBudget: [0, 5_000_000],
     totalTokenBudget: [0, 50_000_000],
@@ -677,6 +722,9 @@ export function apply(ctx, config) {
   }
   const clampPatch = (patch) => {
     const p = { ...patch }
+    for (const key of ['dmReplyMaxAgeDays', 'inboxPollSeconds', 'learningDailyBudget', 'learningIntervalSeconds', 'journalDailyBudget']) {
+      if (key in p) p[key] = clampNum(key, p[key], DEFAULTS[key])
+    }
     if ('perDay' in p) p.perDay = clampNum('perDay', p.perDay, 0)
     if ('reportLevel' in p) p.reportLevel = ['full', 'brief', 'off'].includes(String(p.reportLevel)) ? String(p.reportLevel) : 'full'
     if ('replyToComments' in p) p.replyToComments = Boolean(p.replyToComments)
@@ -737,6 +785,16 @@ export function apply(ctx, config) {
   }
 
   const hostCfg = () => normalize(migrateVideoSettings(config), { ...DEFAULTS })       // 宿主那份（schema 校验过、默认值已填）
+  // The old maximum was 100. Upgrade it once; later explicit smaller limits
+  // remain user choices and are never re-expanded by a restart.
+  withFileLockSync(cfgFile, () => {
+    const raw = readJsonFileSync(cfgFile, {})
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('CONFIG_JSON_INVALID: expected an object')
+    if (Number(raw._deepmoyuAutonomyVersion) >= 3) return
+    const expand = raw.stickerCapacity === 100
+    writeJson(cfgFile, { ...raw, _deepmoyuAutonomyVersion: 3, ...(expand ? { stickerCapacity: 150,
+      _set: [...new Set([...(Array.isArray(raw._set) ? raw._set : []), 'stickerCapacity'])] } : {}) })
+  })
   const savedCfg = () => normalize(migrateRunSettings(migrateVideoSettings(readJson(cfgFile, {})), hostCfg()), { ...DEFAULTS })
   /**
    * ⭐⭐ 0.1.11（2026-10-19 · 第三批用户报"开关还是回弹"之后改的）
@@ -944,8 +1002,6 @@ export function apply(ctx, config) {
   // Keep the originating run's cancellation through nested async wrapper calls.
   const toolExecution = new AsyncLocalStorage()
   const toolBrowseGeneration = new AsyncLocalStorage()
-  let mcp = null
-  let mcpKey = ''
   const mcpKeyNow = () => `${cfg.pythonPath}|${join(stateDir, 'mcp_server.py')}`
 
   /**
@@ -964,29 +1020,33 @@ export function apply(ctx, config) {
     .map((f) => { try { const s = statSync(f); return `${s.size}:${s.mtimeMs}` } catch { return '-' } })
     .join('|')
 
+  const mcpManager = createMcpManager({
+    getKey: () => `${mcpKeyNow()}#${mcpStampNow()}`,
+    createClient: () => {
+      const script = join(stateDir, 'mcp_server.py')
+      if (!existsSync(script)) throw new Error(`家里没有 mcp_server.py（应有 ${script}）—— 装上插件后重启一次 dsh 会自动铺好`)
+      return new McpClient({
+        command: cfg.pythonPath || 'python',
+        args: [script],
+        cwd: stateDir,                     // 凭证落在家里 ✓
+        // ⭐ 这个内置的 Python MCP 会往 stdout 打中文（ensure_ascii=False）；
+        //    Windows 默认 GBK 的话，中文/emoji 一进管道就可能炸 ⇒ 钉死 UTF-8
+        env: uvEnv(),
+        log,
+      })
+    },
+  })
+
   const ensureMcp = async () => {
-    const stamp = mcpStampNow()
-    // 旧代码只看 `cfg.pythonPath|脚本路径`：路径没变就以为没变 ⇒ 改了 .py 也不会重起。
-    // 现在把脚本指纹也算进 key 里，改完 .py 的下一次工具调用就会自动换一个新子进程。
-    if (mcp?.running && mcpKey === `${mcpKeyNow()}#${stamp}`) return mcp
-    if (mcp) {
-      if (mcp.running) log('MCP 脚本变了，重启子进程（判重代码不重起不会生效）')
-      mcp.stop()
-      mcp = null
-    }
     const script = join(stateDir, 'mcp_server.py')
     if (!existsSync(script)) throw new Error(`家里没有 mcp_server.py（应有 ${script}）—— 装上插件后重启一次 dsh 会自动铺好`)
-    mcpKey = `${mcpKeyNow()}#${mcpStampNow()}`
-    mcp = new McpClient({
-      command: cfg.pythonPath || 'python',
-      args: [script],
-      cwd: stateDir,                     // 凭证落在家里 ✓
-      // ⭐ 这个内置的 Python MCP 会往 stdout 打中文（ensure_ascii=False）；
-      //    Windows 默认 GBK 的话，中文/emoji 一进管道就可能炸 ⇒ 钉死 UTF-8
-      env: uvEnv(),
-      log,
-    })
-    return mcp
+    const expectedKey = `${mcpKeyNow()}#${mcpStampNow()}`
+    if (mcpManager.current?.running && mcpManager.key !== expectedKey) {
+      log('MCP 脚本变了，重启子进程（判重代码不重起不会生效）')
+    }
+    // The manager starts the client before yielding and shares that handshake
+    // across concurrent calls. A fingerprint change retires the old generation.
+    return await mcpManager.ensure()
   }
 
   const call = async (toolName, args, opts) => {
@@ -1010,6 +1070,7 @@ export function apply(ctx, config) {
     const checkSubmission = () => {
       signal?.throwIfAborted()
       assertScope()
+      execution?.submitGuard?.()
       if (sending) {
         refreshCfg()
         const row = reviewed?.row
@@ -1076,20 +1137,19 @@ export function apply(ctx, config) {
     stickerSkipLoggedAt.set(text, now)
     log(`表情自动化（collect-skipped）：${text}（这条 6 小时内只提示一次；想继续收就 forget 一张）`)
   }
+  const reviewStickerImage = async ({ candidate, bytes, fmt, signal }) => {
+    refreshCfg()
+    const route = String(cfg.stickerVisionModelId || configuredBackgroundModel()).trim()
+    let llm = null, attachments = null
+    try { llm = ctx.get('llm') } catch { /* fail closed below */ }
+    try { attachments = ctx.get('attachments') } catch { /* fail closed below */ }
+    return judgeStickerCandidate({ llm, attachments, route, candidate, bytes, fmt, signal })
+  }
   const stickerAutomation = createStickerAutomation({
     stateDir,
     getConfig: () => { refreshCfg(); return cfg },
-    /* 🐟 2026-11-02（使用者 m00938 第 2 条）：收进库之前先让宿主自己的模型看一眼这条评论，
-     *   判"这张图当表情值不值得收"，给的分数同时是**淘汰机制**的依据（见 sticker.mjs）。
-     *   线路复用后台模型那条（backgroundModelId），不额外要密钥、不自动换模型；
-     *   没有线路或线路报错时 judgeStickerCandidate 一律 fail open —— 照老规矩收，只是没有分数。 */
-    judge: async ({ candidate, signal }) => {
-      const route = String(cfg.backgroundModelId || '').trim()
-      if (!route) return { suitable: true, score: null, description: '', tags: [], reason: '没有配置后台模型线路，这次只过本地词表', source: 'skip' }
-      let llm = null
-      try { llm = ctx.get('llm') } catch { llm = null }
-      return judgeStickerCandidate({ llm, route, candidate, signal })
-    },
+    /* 复用后台指定线路进行真实图片审核；没有 vision 能力、失败或超时都不入库。 */
+    judge: reviewStickerImage,
     onEvent: (kind, value) => {
       if (kind === 'collected') {
         const tail = value.evicted ? `，顶掉了「${value.evicted.name}」` : ''
@@ -1144,6 +1204,7 @@ export function apply(ctx, config) {
   const backgroundExecutions = new WeakSet()
   // Contexts follow the actual agent/run object, so unrelated chats never share progress.
   const browseContexts = new WeakMap()
+  const conversationProgress = createConversationProgress()
   const browseOwner = exec => exec?.browseScope || exec?.agent || null
   const browseContext = exec => {
     const owner = browseOwner(exec)
@@ -1225,9 +1286,11 @@ export function apply(ctx, config) {
     'bili_received_replies', 'bili_my_notices', 'bili_my_dynamics', 'bili_opus_comments',
     'bili_my_video_comments', 'bili_reply', 'bili_comment', 'bili_reply_opus', 'bili_dm_inbox',
     'bili_dm_thread', 'bili_dm_reply', 'bili_moment', 'bili_deliver'])
+  const commentTools = new Set(['bili_comment', 'bili_reply', 'bili_reply_opus'])
   const tool = (spec) => {
     const wrapped = {
     ...spec,
+    description: spec.description + (commentTools.has(spec.name) ? '\n' + COMMENT_EXPRESSION_GUIDE : ''),
     output: textOutput,
     // ⭐ 流水就记在这一层：18 只工具一个都跑不掉，也不用每只都写一遍 log
     async execute(args, exec) {
@@ -1257,14 +1320,62 @@ export function apply(ctx, config) {
       const id = `t${++actSeq}`
       if (!quiet) act('call', describeCall(spec.name, args), { tool: spec.name, id })
       const generation = { owner: browseOwner(exec), context: browseContext(exec), tool: spec.name }
+      let videoHistory = null
       try {
         let v = safe(await toolBrowseGeneration.run(generation, () => toolExecution.run(exec || {}, async () => {
           exec?.signal?.throwIfAborted()
+          // Reject an unwanted comment before preview, pacing or any platform
+          // access. Approval executes this same check again for older drafts.
+          if (commentTools.has(spec.name)) {
+            const expression = commentExpressionCheck(args?.text)
+            if (!expression.ok) return { ...expression, blocked: true, stage: 'preflight', code: 'COMMENT_EXPRESSION' }
+            if (spec.name !== 'bili_comment' && /^[1-9]\d*$/.test(String(args?.rpid || ''))) {
+              const target = { ...args, kind: spec.name === 'bili_reply_opus' ? 'opus' : 'video' }
+              const incoming = inboxStore.get(target)
+              const duplicate = replyHistory.check({ ...target, uid: incoming?.uid })
+              if (!duplicate.ok) return { ...duplicate, blocked: true, stage: 'preflight', code: 'REPLY_REPEATED_BODY' }
+            }
+          }
           const review = await queueSendReview(spec.name, args, exec)
           if (review) return review
           if (!browseGenerationCurrent(exec)) return { ok: false, reason: 'mode_required', hint: '调用开始后的角色作用域已改变，请在当前模式重新发起。' }
           return spec.execute(args, exec)
         })))
+        if (['bili_reply', 'bili_reply_opus'].includes(spec.name) && /^[1-9]\d*$/.test(String(args?.rpid || ''))
+          && !v?.error && !v?.blocked && !v?.unknown && !v?.alreadyReplied && !v?.already_replied
+          && (v?.ok === true || v?.success === true)) {
+          try {
+            const target = { ...args, kind: spec.name === 'bili_reply_opus' ? 'opus' : 'video' }
+            const incoming = inboxStore.get(target)
+            replyHistory.remember({ ...target, uid: incoming?.uid })
+          } catch (error) { log('回复正文去重记录保存失败：' + String(error?.message || error)) }
+        }
+        if (manuallyApproved || (isFishExecution(exec) && browseGenerationCurrent(exec))) {
+          const event = { tool: spec.name, args, result: v, at: Date.now() }
+          if (!manuallyApproved) {
+            try { journalService?.observe(event) } catch (error) { log('日记证据保存失败：' + String(error?.message || error)) }
+            try { learningPipeline?.observe(event) } catch (error) { log('学习证据保存失败：' + String(error?.message || error)) }
+          }
+          const source = ({ bili_dm_inbox: 'dm', bili_received_replies: 'received', bili_my_video_comments: 'video', bili_opus_comments: 'opus' })[spec.name]
+          if (source && v && typeof v === 'object') {
+            try { inboxStore.ingest(source, v, { policy: cfg, scope: source === 'opus' ? `opus:${args.opus_id}` : source }) }
+            catch (error) { log('待回复队列保存失败：' + String(error?.message || error)) }
+          }
+          const kind = spec.name === 'bili_dm_reply' ? 'dm' : spec.name === 'bili_reply_opus' ? 'opus' : spec.name === 'bili_reply' ? 'video' : ''
+          if (kind) {
+            const target = { ...args, kind }
+            try {
+              if (v?.unknown) inboxStore.transition(target, 'send_unknown')
+              else if (v?.reviewId || v?.queued) inboxStore.transition(target, 'attention', { reason: 'pending_review' })
+              else if (v?.alreadyReplied || v?.already_replied || v?.success === true || (v?.ok === true && !v?.blocked)) {
+                const incoming = inboxStore.get(target)
+                inboxStore.transition(target, 'sent', { receipt: String(v.rpid || v.msg_seqno || 'guarded-send') })
+                if (kind === 'dm' && !v?.alreadyReplied) relationships.remember({ channel: 'dm', uid: args.uid,
+                  incomingId: args.msg_seqno, incoming: incoming?.content, reply: args.text })
+              } else if (v?.code === 'DM_PREFLIGHT_FAILED') inboxStore.transition(target, 'preflight_failed')
+            } catch (error) { log('回复回执保存失败：' + String(error?.message || error)) }
+          }
+        }
         if (browseContexts.get(generation.owner) === generation.context && isFishExecution(exec)
           && (browsingTools.has(spec.name) || spec.name === 'bili_pace' || spec.name === 'bili_seen')) {
           const local = browseContext(exec)
@@ -1278,6 +1389,7 @@ export function apply(ctx, config) {
               && !(local.progress?.readBvids || []).includes(String(args?.bvid || '').trim())
             const interacted = ['bili_comment', 'bili_reply', 'bili_reply_opus', 'bili_dm_reply', 'bili_moment'].includes(spec.name) && (v?.ok === true || v?.success === true || v?.guard_status === 'sent')
             if (succeeded && (found || read || interacted)) local.workVersion = (Number(local.workVersion) || 0) + 1
+            if (exec?.agent?.session && spec.name !== 'bili_say') conversationProgress.tool(exec.agent.session)
             local.progress = observeBrowseProgress(local.progress, { tool: spec.name, args, result: v })
             if (spec.name === 'bili_search' && typeof args?.keyword === 'string') local.topic = redactRecordText(args.keyword, { maxLength: 120 })
             const brief = renderBrowseProgress(local)
@@ -1285,6 +1397,10 @@ export function apply(ctx, config) {
             if (v && typeof v === 'object' && !Array.isArray(v) && fingerprint !== local.lastProgressFingerprint) {
               v = { ...v, browse_progress: brief }
               local.lastProgressFingerprint = fingerprint
+            }
+            if (!['bili_say', 'bili_curiosity'].includes(spec.name)) {
+              videoHistory = videoHistoryEventForTool({ tool: spec.name, args, result: v,
+                progress: { ...local.progress, topic: local.topic }, at: Date.now() })
             }
             /* 🕐 2026-11-14：单行实时快照挂在**回执尾部**（缓存安全）——
              *    系统提示词里已经不再放时间/配额（那会让前缀缓存整段作废），
@@ -1307,16 +1423,28 @@ export function apply(ctx, config) {
         if (!quiet) {
           const sum = describeResult(v)
           const ms = Date.now() - t0
-          act('done', sum ? `${describeCall(spec.name, args)} → ${sum}` : `${describeCall(spec.name, args)}（${ms}ms）`, { tool: spec.name, ms, id })
+          act('done', sum ? `${describeCall(spec.name, args)} → ${sum}` : `${describeCall(spec.name, args)}（${ms}ms）`,
+            { tool: spec.name, ms, id, ...(videoHistory ? { videoHistory } : {}) })
         }
         return v
       } catch (e) {
         if (browsingTools.has(spec.name) && isFishExecution(exec)
           && browseContexts.get(generation.owner) === generation.context) {
           const local = browseContext(exec)
-          if (local) local.progress = observeBrowseProgress(local.progress, { tool: spec.name, args, result: { ok: false, error: 'tool-failed' } })
+          if (local) {
+            local.progress = observeBrowseProgress(local.progress, { tool: spec.name, args, result: { ok: false, error: 'tool-failed' } })
+            const history = videoHistoryEventForTool({ tool: spec.name, args,
+              result: { ok: false, error: '工具调用失败，稍后再试' }, progress: { ...local.progress, topic: local.topic }, at: Date.now() })
+            if (history) videoHistory = history
+          }
         }
-        if (!quiet) act('fail', `${describeCall(spec.name, args)} 出错：${String(e?.message ?? e).slice(0, 140)}`, { tool: spec.name, id })
+        if (!quiet) {
+          const text = `${describeCall(spec.name, args)} 出错：${String(e?.message ?? e).slice(0, 140)}`
+          const failedHistory = ['bili_subtitle'].includes(spec.name)
+            ? videoHistoryEventForTool({ tool: spec.name, args, result: { error: '工具调用失败，稍后再试' },
+              progress: browseContext(exec)?.progress, at: Date.now() }) : null
+          act('fail', text, { tool: spec.name, id, ...(failedHistory ? { videoHistory: failedHistory } : {}) })
+        }
         throw e
       }
     },
@@ -1713,9 +1841,13 @@ export function apply(ctx, config) {
     description: '看谁回复了你的评论（评论区收到的回复/@）。开了「自动回复评论」时，每一轮先看这里有没有人要回。\n'
       + '⭐ 每条都标了 `can_reply`（这条**能不能回**）和 `skip_reason`（不能回的原因：回过了 / 没 rpid）；'
       + '`count=0` 表示最近没有要回的回复，是正常结果。',
-    parameters: {},
-    async execute() {
-      const o = await call('bili_received_replies', {})
+    parameters: {
+      num: { type: 'number', description: '本批条数（默认50）' },
+      cursor: { type: 'string', description: '上一批返回的 next_cursor，留空查看最新' },
+      max_pages: { type: 'number', description: '本批最多页数（1–5）' },
+    },
+    async execute(args = {}) {
+      const o = await call('bili_received_replies', { num: Math.max(1, Math.min(100, Number(args.num) || 50)), cursor: String(args.cursor || ''), max_pages: Math.max(1, Math.min(5, Number(args.max_pages) || 1)) })
       if (o?.error) return { ok: false, error: o.error, hint: '回复列表没取到（多半是登录态过期或风控）' }
       const was = repliedCommentsMap()
       const items = (Array.isArray(o?.items) ? o.items : []).map((it) => {
@@ -1727,6 +1859,7 @@ export function apply(ctx, config) {
         return { ...it, already_replied: hit.hit, replied_at: hit.at, can_reply: skip === '', skip_reason: skip }
       })
       return {
+        ...o,
         ok: true,
         count: items.filter((i) => i.can_reply).length,
         total: items.length,
@@ -1837,6 +1970,73 @@ export function apply(ctx, config) {
     if (!st || typeof st !== 'object' || Array.isArray(st)) throw new Error('STATE_JSON_INVALID: expected an object')
     return readableLearningBook(st.learn)
   }
+  let learningSummaryFlight = null
+  const learningSummaryBackoff = new Map()
+  const learningSummaryRoute = (requested = '') => {
+    const selected = String(requested || cfg.learnReviewModelId || cfg.backgroundModelId || cfg.modelId || '').trim().split(' · ')[0]
+    if (selected) return selected
+    try {
+      const model = ctx.get('agentDefaultModel')?.currentSelection?.()
+      if (model?.provider && model?.model) return `${model.provider}/${model.model}`
+    } catch { /* no configured default */ }
+    return ''
+  }
+  const cachedLearningSummary = (snapshot, modelId = '') => {
+    try {
+      const st = snapshot || readJson(dutyStateFile, {})
+      const cache = st?.learnSummary
+      const route = learningSummaryRoute(modelId)
+      return learningSummaryCacheHit(cache, learnLedger(st)) && cache.model === route ? cache : null
+    } catch { return null }
+  }
+  // Starting a run never waits for an extra model request. Approved topical
+  // recall still loads normally; summary refresh runs after a completed turn.
+  const learningForStart = (modelId = '') => {
+    const cached = cachedLearningSummary(null, modelId)
+    return cached ? { ok: true, key: cached.key, summary: cached.summary } : null
+  }
+  const warmLearningSummary = async (modelId = '') => {
+    let snapshot, ledger, key
+    try {
+      snapshot = readJson(dutyStateFile, {})
+      ledger = learnLedger(snapshot)
+      key = approvedLearningKey(ledger)
+    } catch { return { ok: false, reason: 'learning-state-unavailable' } }
+    const cached = cachedLearningSummary(snapshot, modelId)
+    if (cached) return { ok: true, cached: true, key, summary: cached.summary }
+    const route = learningSummaryRoute(modelId)
+    const backoff = learningSummaryBackoff.get(`${key}:${route}`) || 0
+    if (backoff > Date.now()) return { ok: false, reason: 'summary-retry-backoff', key }
+    if (learningSummaryFlight?.key === `${key}:${route}`) return learningSummaryFlight.promise
+    const workKey = `${key}:${route}`
+    const promise = (async () => {
+      let signal
+      try { signal = AbortSignal.timeout(8000) } catch { signal = undefined }
+      const result = await summarizeApprovedLearning({ ledger, llm: (() => { try { return ctx.get('llm') } catch { return null } })(), modelId: route, signal })
+      if (!result.ok) {
+        learningSummaryBackoff.set(workKey, Date.now() + 60_000)
+        return result
+      }
+      if (result.skipped) return result
+      try {
+        const saved = await withStateLock(() => {
+          const current = readJsonFileSync(dutyStateFile, {})
+          if (approvedLearningKey(learnLedger(current)) !== result.key) return false
+          writeJson(dutyStateFile, { ...current, learnSummary: result })
+          return true
+        })
+        if (!saved) return { ok: false, reason: 'learning-changed-during-summary', key: result.key }
+        learningSummaryBackoff.delete(workKey)
+        return { ...result, cached: false }
+      } catch {
+        learningSummaryBackoff.set(workKey, Date.now() + 60_000)
+        return { ok: false, reason: 'summary-cache-write-failed', key: result.key }
+      }
+    })()
+    learningSummaryFlight = { key: workKey, promise }
+    try { return await promise }
+    finally { if (learningSummaryFlight?.key === workKey) learningSummaryFlight = null }
+  }
   const curiosityState = () => {
     const state = readJsonFileSync(dutyStateFile, {})
     if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error('STATE_JSON_INVALID: expected an object')
@@ -1851,7 +2051,12 @@ export function apply(ctx, config) {
       if (result.ok && result.changed) writeJson(dutyStateFile, { ...state, curiosity: result.board })
       return result
     })
-    if (result.ok && result.changed) act('curiosity', '更新好奇心手帐', { action: args.action, topicId: result.id || args.id || '', bvid: result.item?.bvid || '' })
+    if (result.ok && result.changed) {
+      const videoHistory = args.action === 'note'
+        ? videoHistoryEventForTool({ tool: 'bili_curiosity', args, result: { ok: true }, at: Date.now() }) : null
+      act('curiosity', '更新好奇心手帐', { action: args.action, topicId: result.id || args.id || '', bvid: result.item?.bvid || '',
+        ...(videoHistory ? { videoHistory } : {}) })
+    }
     return result
   }
   const curiosityForRun = id => {
@@ -1886,6 +2091,13 @@ export function apply(ctx, config) {
     if (result.saved) {
       try { appendLearningRecord(stateDir, result.auditEvent) } catch (e) { log('学习审计归档失败：' + String(e?.message ?? e)) }
       queueMirror('学习保存')
+      if (['approve', 'forget'].includes(String(result.auditEvent?.action || ''))) {
+        // Summary generation is single-flight and cached by approved-learning content;
+        // it never blocks a learning write or changes the approval decision.
+        void warmLearningSummary(String(cfg.learnReviewModelId || cfg.backgroundModelId || '')).then(summary => {
+          if (summary?.ok && !summary.cached && !summary.skipped) act('note', '已更新已批准学习的简短运行摘要')
+        }).catch(() => {})
+      }
     }
     return result
   }
@@ -2208,10 +2420,12 @@ export function apply(ctx, config) {
       + '⭐ 想知道「我发的动态下面有没有人说话」，先用这只找 `has_comments=true` 的，再 `bili_opus_comments`。\n'
       + '⚠️ 动态没有 BV 号 —— 看评论用 `bili_opus_comments`，回评论用 `bili_reply_opus`，都别用 `bili_reply`。',
     parameters: {
+      cursor: { type: 'string', description: '上一批 next_cursor，留空从最新开始' },
+      max_pages: { type: 'number', description: '本批最多页数（1–5）' },
       num: { type: 'number', description: '看几条（默认 10，最多 30）' },
     },
     async execute(args) {
-      const r = await call('bili_my_dynamics', { num: Math.max(1, Math.min(Number(args.num) || 10, 30)) })
+      const r = await call('bili_my_dynamics', { num: Math.max(1, Math.min(Number(args.num) || 20, 100)), cursor: String(args.cursor || ''), max_pages: Math.max(1, Math.min(5, Number(args.max_pages) || 1)) })
       const o = typeof r === 'object' && r ? r : {}
       if (o.error) return { ok: false, error: String(o.error) }
       const items = Array.isArray(o.items) ? o.items : []
@@ -2219,6 +2433,7 @@ export function apply(ctx, config) {
         ok: true,
         count: items.length,
         withComments: items.filter((i) => i.has_comments).length,
+        next_cursor: o.next_cursor || '', has_more: o.has_more === true, pages_read: o.pages_read, partial_errors: o.partial_errors,
         items,
         hint: o.hint || '动态没有 BV 号：看评论用 bili_opus_comments、回评论用 bili_reply_opus。',
       }
@@ -2230,6 +2445,8 @@ export function apply(ctx, config) {
     description: '看一条动态（opus）下面有什么评论 —— 动态没有 BV 号，所以别用 bili_reply，用这只。\n'
       + '⭐ 每条标了 `can_reply` / `skip_reason` / `is_me`；`how_to_reply` 里写好了要怎么回。',
     parameters: {
+      cursor: { type: 'string', description: '上一批 next_cursor，含楼中楼进度' },
+      max_pages: { type: 'number', description: '本批最多请求页数（1–5）' },
       opus_id: { type: 'string', description: '动态 id（bilibili.com/opus/<这串数字>，或通知里的 opus_id）。⚠️ 它是 19 位大数，**必须原样当字符串传** —— 转成数字末几位会变 0，B站 就找不到这条动态了' },
       num: { type: 'number', description: '看几条（默认 10，最多 30）' },
     },
@@ -2237,7 +2454,7 @@ export function apply(ctx, config) {
       // Keep exact decimal identifiers from the read boundary through to replies.
       // Unsafe numbers have already lost information and cannot be repaired by String().
       const opusId = normalizeId(args.opus_id, { allowZero: false })
-      const r = await call('bili_opus_comments', { opus_id: opusId, num: Math.max(1, Math.min(Number(args.num) || 10, 30)) })
+      const r = await call('bili_opus_comments', { opus_id: opusId, num: Math.max(1, Math.min(Number(args.num) || 30, 100)), cursor: String(args.cursor || ''), max_pages: Math.max(1, Math.min(5, Number(args.max_pages) || 1)) })
       const o = typeof r === 'object' && r ? r : {}
       if (o.error) return { ok: false, error: String(o.error) }
       const was = repliedCommentsMap()
@@ -2259,6 +2476,7 @@ export function apply(ctx, config) {
         total: items.length,
         items,
         hint: '动态评论回复要用 bili_reply_opus(opus_id, rpid, root, text)，不是 bili_reply。',
+        next_cursor: o.next_cursor || '', has_more: o.has_more === true, pages_read: o.pages_read, partial_errors: o.partial_errors,
       }
     },
   })
@@ -2270,13 +2488,15 @@ export function apply(ctx, config) {
       + '每条标了 `can_reply` / `skip_reason` / `is_me`，rpid/root/aid 都是字符串。'
       + '回复用 `bili_reply(bvid, rpid, root, text)`（和回别人视频下的评论同一只）。',
     parameters: {
+      cursor: { type: 'string', description: '上一批 next_cursor，保留投稿和楼中楼扫描进度' },
+      max_pages: { type: 'number', description: '本批最多请求页数（1–5）' },
       num: { type: 'number', description: '每个视频最多看几条评论（默认 10，最多 30）' },
       videos: { type: 'number', description: '查最近几个投稿（默认 3，最多 10）' },
     },
     async execute(args) {
       const num = Math.max(1, Math.min(Number(args.num) || 10, 30))
       const videos = Math.max(1, Math.min(Number(args.videos) || 3, 10))
-      const o = await call('bili_my_video_comments', { num, videos })
+      const o = await call('bili_my_video_comments', { num, videos, cursor: String(args.cursor || ''), max_pages: Math.max(1, Math.min(5, Number(args.max_pages) || 1)) })
       if (o?.error) return { ok: false, error: String(o.error), hint: '没取到（多半是登录态过期或接口抽风），别重试着硬冲' }
       const was = repliedCommentsMap()
       const items = (Array.isArray(o.items) ? o.items : []).map((it) => {
@@ -2298,6 +2518,7 @@ export function apply(ctx, config) {
         total: items.length,
         items,
         videos: o.videos || [],
+        next_cursor: o.next_cursor || '', has_more: o.has_more === true, pages_read: o.pages_read, partial_errors: o.partial_errors,
         hint: '只看 `can_reply=true` 的（判重由宿主算好，不设条数上限）；回的时候 rpid/root 照抄字符串，别转数字。',
       }
     },
@@ -2449,6 +2670,8 @@ export function apply(ctx, config) {
       + '⭐ 每条都标了 `can_reply`（这条**能不能回**）和 `skip_reason`（不能回的原因：回过了 / 陌生人 / 晾太久）；'
       + '`count=0` 表示最近没有要回的私信，是正常结果。**没有每日条数上限** —— 想回几条就回几条。',
     parameters: {
+      cursor: { type: 'string', description: '上一批 next_cursor，留空查看新来信' },
+      max_pages: { type: 'number', description: '本批最多页数（1–5）' },
       num: { type: 'number', description: '最多看几条（默认 10）' },
     },
     async execute(args) {
@@ -2459,7 +2682,7 @@ export function apply(ctx, config) {
        *    一次收件箱 = N 次额外 API。45 秒内的重复调用直接复用上一次结果，不发新请求。 */
       const now = Date.now()
       const cached = dmInboxCache.value
-      if (cached && now - cached.at < 45_000 && !(Number(args?.num) > 0 && Number(args.num) > cached.num)) {
+      if (cached && cached.cursor === String(args.cursor || '') && now - cached.at < 45_000 && !(Number(args?.num) > 0 && Number(args.num) > cached.num)) {
         return { ...cached.result, cached: true, hint: '（45 秒内刚查过，这是上次的结果）' + (cached.result.hint || '') }
       }
       /* 🛡 真正发请求前记一次"尝试"（成功失败都记）：失败退避要用它，见 `renderBrowseProgress`。
@@ -2470,7 +2693,7 @@ export function apply(ctx, config) {
           writeJson(dutyStateFile, { ...st, lastDmAttemptAt: new Date(now).toISOString() })
         })
       } catch { /* 记不上不影响回执 */ }
-      const r = await call('bili_dm_list', { num: Math.max(1, Math.min(Number(args.num) || 10, 30)) })
+      const r = await call('bili_dm_list', { num: Math.max(1, Math.min(Number(args.num) || 30, 100)), cursor: String(args.cursor || ''), max_pages: Math.max(1, Math.min(5, Number(args.max_pages) || 1)) })
       const o = typeof r === 'object' && r ? r : {}
       if (o.error) {
         // ⚠️ 读失败不能记成"查过了"——否则下一轮会以为刚看过、把私信晾着。
@@ -2502,8 +2725,9 @@ export function apply(ctx, config) {
         autoReplyDm: Boolean(cfg.autoReplyDm),
         hint: items.length === 0
           ? '最近没有「对方说最后一句」的私信 —— 这是正常结果，不是出错'
-          : '`can_reply=true` 的想回就回：bili_dm_reply(uid=…, text=…, msg_seqno=…)。'
-            + '`skip_reason` 说了为什么不能回的别硬回；**没有条数上限**，也不必每条都答。',
+          : '所有 `can_reply=true` 的来信都要回应：bili_dm_reply(uid=…, text=…, msg_seqno=…)；限速时保留待办，下轮继续。'
+            + '`skip_reason` 说明的限制仍需遵守；没有每日条数上限，同一段连续来信可以合并回复。',
+        next_cursor: o.next_cursor || '', has_more: o.has_more === true, pages_read: o.pages_read, partial_errors: o.partial_errors,
       }
       // 只有**成功读到**才记时间：这是给"多久没查过私信"用的真凭据。
       try {
@@ -2512,7 +2736,7 @@ export function apply(ctx, config) {
           writeJson(dutyStateFile, { ...st, lastDmCheckAt: new Date().toISOString(), lastDmCount: items.length })
         })
       } catch { /* 记不上不影响回执 */ }
-      dmInboxCache.value = { at: now, num: Math.max(1, Math.min(Number(args.num) || 10, 30)), result }
+      dmInboxCache.value = { at: now, cursor: String(args.cursor || ''), num: Math.max(1, Math.min(Number(args.num) || 30, 100)), result }
       return result
     },
   })
@@ -2521,13 +2745,15 @@ export function apply(ctx, config) {
     name: 'bili_dm_thread',
     description: '看和某个人的私信往来（最近约三十条，按时间从早到晚）。要接话、要判断这人是谁，先翻这里。',
     parameters: {
+      cursor: { type: 'string', description: '上一批 next_cursor，读取更早的来往' },
+      max_pages: { type: 'number', description: '本批最多页数（1–5）' },
       uid: { type: 'string', required: true, description: '对方 UID（从 bili_dm_inbox 的 items[].uid 拿）' },
       num: { type: 'number', description: '最多几条（默认 20）' },
     },
     async execute(args) {
       const uid = normalizeId(args.uid, { allowZero: false })
       if (!uid) return { ok: false, error: 'uid 要填数字（从 bili_dm_inbox 拿）' }
-      const r = await call('bili_dm_thread', { talker_id: uid, num: Math.max(1, Math.min(Number(args.num) || 20, 50)) })
+      const r = await call('bili_dm_thread', { talker_id: uid, num: Math.max(1, Math.min(Number(args.num) || 20, 100)), cursor: String(args.cursor || ''), max_pages: Math.max(1, Math.min(5, Number(args.max_pages) || 1)) })
       const o = typeof r === 'object' && r ? r : {}
       return o.error ? { ok: false, error: String(o.error) } : { ok: true, ...o }
     },
@@ -2537,11 +2763,11 @@ export function apply(ctx, config) {
     name: 'bili_dm_reply',
     description: '回一条 B站 私信（真的发出去，拿使用者自己的号）。\n'
       + '⏱️ **节奏闸**：发之前先 `bili_pace({kind:"dm"})` 查看当前间隔、小时余量和冷却；'
-      + '10 分钟最多 10 次出手。**没有每日条数上限 —— 想回就回，不想回就放着**。\n'
+      + '10 分钟最多 10 次出手。没有每日条数上限；有效新来信应逐一回复，暂时限速的留在队列中稍后处理。\n'
       + '⚠️ 但私信在 B站 举报权重里最重（是唯一直接推到别人手机的动作）：**别对着同一个人连着发**，'
       + '同一个 `msg_seqno` 只回一次（宿主记着账本），回得短、像人说话。\n'
       + '🔴 安全闸：「自动回复私信」默认关闭。只有本人在工作台手动打开后才允许发送；模型不能用 force 或配置 PATCH 绕过。\n'
-      + '⚠️ 同一个 `msg_seqno` 只回一次（宿主记着账本，重复回会被挡）。**没有每日条数上限** —— 想回就回，不想回就放着。',
+      + '⚠️ 同一个 `msg_seqno` 只回一次（宿主记着账本，重复回会被挡）。有效新来信应逐一回复，发送结果未知时先核对回执。',
     parameters: {
       uid: { type: 'string', required: true, description: '发给谁（对方 UID）' },
       text: { type: 'string', required: true, description: '私信正文（短、像人说话、按人格；别粘链接、别写手机号）' },
@@ -2563,6 +2789,9 @@ export function apply(ctx, config) {
           hint: '工作台 → 互动与投递中的「自动回复私信」未开启，请本人手动调整；模型不能用 force 自授权限。',
         }
       }
+      // A local cooldown never needs a platform request. Check it before fetching context.
+      const initialPace = paceGate('dm', Boolean(args.force))
+      if (initialPace) return initialPace
       // 闸门二：判重（同一条私信只回一次 —— 这是最容易被模型搞砸的地方）
       // 🔁 2026-10-21：改走统一钥匙 `dm:<seqno>`，老账本里裸 seqno 的照样认（不然老数据一升级就失效）
       if (seqno !== '0') {
@@ -2594,27 +2823,37 @@ export function apply(ctx, config) {
         /* ⭐ 翻 50 条（2026-11-14 修）：原来写 100，但 MCP 侧硬钳到 50（mcp_server.py:2193
          *    `out[:max(1, min(int(num), 50))]`）—— 写 100 从来没有多拿到一条，注释里那句
          *    "多要不亏" 是错的。现在按真实上限 50 要，并把 MCP 的钳制说清楚。 */
-        const rr = await call('bili_dm_list', { num: 50 })
+        let rr
+        try { rr = await call('bili_dm_thread', { talker_id: uid, num: 30, max_pages: 1 }) }
+        catch (error) { return { ok: false, code: 'DM_PREFLIGHT_FAILED', error: '暂时未能核对这段私信，稍后自动重试', retryable: true } }
         const ro = typeof rr === 'object' && rr ? rr : {}
         /* 🔴 2026-11-14 修误报：以前只要 `ro.items` 里找不到就报 staleSeqno「这条已经不在了」。
          *    但 `bili_dm_list` 失败（-509 请求过于频繁、登录态过期）时根本没有 items ——
          *    于是一次**网络失败**被说成**消息消失**，模型据此放弃一条真实私信。
          *    现在先判 `ro.error`：取不到就说取不到，让模型稍后重试，别报假的 stale。 */
         if (ro.error) {
-          return { ok: false, unknown: true, error: String(ro.error), hint: '复核私信时收件箱没取到（不是消息消失），稍后重试同一条即可。' }
+          return { ok: false, code: 'DM_PREFLIGHT_FAILED', retryable: true, error: '复核私信暂时失败，消息仍留在待回复队列。' }
         }
-        const fresh = (Array.isArray(ro.items) ? ro.items : []).find((x) => readableId(x.msg_seqno) === seqno && readableId(x.uid) === uid)
+        const fresh = (Array.isArray(ro.items) ? ro.items : []).find((x) => readableId(x.msg_seqno) === seqno && readableId(x.uid || ro.talker_id) === uid && x.is_me !== true)
         if (!fresh) {
           return {
             ok: false, blocked: true, staleSeqno: true,
-            hint: `收件箱前 50 条里没有 msg_seqno=${seqno} 这一条了（对方又发了新的、或者这条已经回过了）—— 重新 bili_dm_inbox 看一眼，用最新的那条回。`,
+            code: 'DM_CONTEXT_CHANGED', retryable: true,
+            hint: '当前会话页未找到这条来信，请补取会话上下文并以最新来信回复；原待办保留。',
           }
         }
         if (readableId(fresh.uid) !== uid) {
           return { ok: false, blocked: true, hint: `msg_seqno=${seqno} 不是 ${uid} 发的（是 ${fresh.uid}）—— uid 和 seqno 对不上，别硬发。` }
         }
         const dmSeen = dupLookup(dmRepliedMap(), keyDmReply(seqno, uid), legacyDmKeys(seqno))
-        const skip = dmSkipReason(fresh, cfg, dmSeen.hit ? { at: dmSeen.at } : undefined)
+        let policyEvidence = inboxStore.get({ kind: 'dm', uid, msg_seqno: seqno })
+        if (cfg.dmReplyFollowedOnly && !policyEvidence) {
+          const check = await call('bili_dm_list', { num: 50, max_pages: 1 })
+          policyEvidence = (check?.items || []).find(row => readableId(row.uid) === uid)
+        }
+        const timestamp = Number(fresh.time) > 0 ? Number(fresh.time) * (Number(fresh.time) < 1e12 ? 1000 : 1) : 0
+        const skip = dmSkipReason({ ...fresh, uid, is_follow: fresh.is_follow ?? policyEvidence?.isFollow ?? policyEvidence?.is_follow,
+          days_ago: fresh.days_ago ?? (timestamp ? (Date.now() - timestamp) / 86400000 : policyEvidence?.daysAgo) }, cfg, dmSeen.hit ? { at: dmSeen.at } : undefined)
         if (skip && !args.force) return { ok: false, blocked: true, hint: skip }
       }
       /* ⏱️ 出手节奏（2026-10-21 m18802 第 1、2 条 + 风控资料；当晚 17:44 使用者又要求放宽）：
@@ -2631,6 +2870,7 @@ export function apply(ctx, config) {
         return { ok: false, unknown: o.success !== false && !o.error, error: String(o.error || o.message || '发送结果未知'), raw: o, ...(risk ? { riskNote: risk } : {}) }
       }
       const warnings = []
+      dmInboxCache.value = null
       const paced = await safeBookkeep('paceDone(dm)', () => paceDone('dm', o))
       if (paced?.bookkeepError) warnings.push('pace: ' + paced.bookkeepError)
       // 记账本：判重 + 当日额度（**发成功之后才记** —— 失败了记上就再也回不了）
@@ -2787,6 +3027,7 @@ export function apply(ctx, config) {
         const r = await collectSticker(stateDir, { name: args?.name, url: args?.url, path: args?.path,
           description: args?.description, tags: args?.tags, bvid: args?.bvid, rpid: args?.rpid,
           capacity: cfg.stickerCapacity, signal: exec?.signal,
+          review: image => reviewStickerImage({ ...image, candidate: { ...args, ...image.candidate } }),
           get stickerReview() { refreshCfg(); return cfg.stickerReview } })
         if (!r.ok) return { ok: false, error: r.error }
         return {
@@ -3264,12 +3505,12 @@ export function apply(ctx, config) {
     },
   })
 
-  /* 本地可选接话。不能强制每条解释选片理由，否则普通聊天也会变成工作汇报。 */
+  /* 本地接话不等于主会话普通消息；两者不能互相冒充。 */
   tool({
     name: 'bili_say',
     description: '可选：往本地活动流水里留一句想和使用者分享的话（纯文本，不超过200字），不发给B站。'
-      + '按当前全局人格接话，说自己的当下反应，不必解释为什么挑中或跳过，不逐项播报工具、队列或下一步。'
-      + '没有想说的就不用调用；每条视频、每轮都不强制发言。',
+      + '前台优先直接发普通助手消息；这个工具只写活动流水，不能代替主会话的接话。后台可用它简短交代开刷、发现、新互动或等待。'
+      + '按当前全局人格，说真实的当下反应，不逐项念工具或队列，不强制每条视频发言。',
     parameters: {
       text: { type: 'string', required: true, description: '按当前全局人格想分享的简短话语，不是选片理由或操作汇报' },
       bvid: { type: 'string', description: '（可选）关联的视频 BV 号，方便流水里点开' },
@@ -3285,7 +3526,9 @@ export function apply(ctx, config) {
       const text = String(raw ?? '').trim().slice(0, 200)
       if (!text) return { ok: false, error: 'text 是空的' }
       const bv = String(args?.bvid || '').trim()
-      const row = act('say', text, bv ? { bvid: bv } : undefined)
+      const observation = videoHistoryEventForTool({ tool: 'bili_say', args: { ...args, text, bvid: bv },
+        result: { ok: true, said: text, bvid: bv }, at: Date.now() })
+      const row = act('say', text, { ...(bv ? { bvid: bv } : {}), ...(observation ? { videoHistory: observation } : {}) })
       return { ok: true, said: text, uid: row?.uid ?? null, bvid: bv || '' }
     },
   })
@@ -3306,6 +3549,7 @@ export function apply(ctx, config) {
           return { ok: false, blocked: true, hint: `使用者手动停止了本时段的后台任务（到 ${new Date(hold).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 前不再自动拉起）。想现在跑一轮，请让本人在工作台点「开始」或等到时段结束。` }
         }
       } catch { /* 读不到状态就不拦（与调度器的宽松度一致） */ }
+      await warmLearningSummary(cfg.backgroundModelId || cfg.modelId)
       const r = runDuty('manual')
       return { ok: r.started === true, ...r }
     },
@@ -3333,7 +3577,9 @@ export function apply(ctx, config) {
       if (action === 'resume') return feiyuResume(agent)
       if (action === 'status') return feiyuStatus(agent)
       if (action === 'clear') return feiyuClear(agent)
-      return feiyuStart(agent, { objective: args?.objective, maxRounds: args?.maxRounds })
+      const learning = action === 'start' ? learningForStart(cfg.sessionModelId || cfg.modelId || currentModel(agent)) : null
+      return feiyuStart(agent, { objective: args?.objective, maxRounds: args?.maxRounds,
+        ...(learning?.ok ? { learningSummary: learning.summary, learningSummaryKey: learning.key } : {}) })
     },
   })
 
@@ -3601,16 +3847,9 @@ export function apply(ctx, config) {
    * 时读它 —— 每次都 JSON.parse 1.4MB 是白烧 CPU。这里按 mtime+size 缓存：文件没动就直接复用。
    * ⚠️ 只给**展示型只读**用（快照/进度/配额）；要写盘的地方一律走 `readJson`/`withStateLock` 拿真身。
    */
-  let dutyStateCache = { key: '', value: null }
+  const dutyStateSnapshot = createReadSnapshot(dutyStateFile, file => readJsonFileSync(file, {}))
   const readDutyStateCached = () => {
-    try {
-      const s = statSync(dutyStateFile)
-      const key = `${s.mtimeMs}:${s.size}`
-      if (dutyStateCache.key === key && dutyStateCache.value) return dutyStateCache.value
-      const value = readJson(dutyStateFile, {})
-      dutyStateCache = { key, value }
-      return value
-    } catch { return readJson(dutyStateFile, {}) }
+    try { return dutyStateSnapshot().value } catch { return readJson(dutyStateFile, {}) }
   }
   /**
    * ⚠️ 下面三个写 state.json 的函数都是「读-改-写」，而 `bili_moment` 里是
@@ -3674,14 +3913,14 @@ export function apply(ctx, config) {
       ? { ...row, state: 'unknown', updatedAt: new Date().toISOString(), note: '审批中断（进程重启），结果未知' }
       : row)
   }
-  const reviewBook = () => {
-    const state = readReviewState()
+  const reviewBook = (snapshot) => {
+    const state = snapshot || readReviewState()
     const rows = Array.isArray(state.sendReview) ? state.sendReview : []
     return rows.filter((row) => row && typeof row === 'object' && row.id && row.args && row.tool)
       .map(row => row.state === 'approving' && !reviewSending.has(row.id) ? { ...row, state: 'unknown', error: '审批期间运行中断，发送结果未知。请去 B站核对，不能直接重试。' } : row)
   }
-  const reviewSnapshot = (withItems = true) => {
-    const rows = reviewBook()
+  const reviewSnapshot = (withItems = true, snapshot) => {
+    const rows = reviewBook(snapshot)
     return {
       ok: true,
       enabled: Boolean(cfg.sendReview),
@@ -4047,10 +4286,22 @@ export function apply(ctx, config) {
   }
 
   /** 最近七天的事实回顾：只读日报、token 日账和任务明细，不用模型补写主题。 */
+  const statusTokenFile = join(stateDir, 'token-ledger.json')
+  const statusTokenSnapshot = createReadSnapshot(statusTokenFile, () => tokenLedgerSnapshot(stateDir, { limit: 40, strict: true }))
+  const retrospectiveTokenSnapshot = createReadSnapshot(statusTokenFile, () => tokenLedgerSnapshot(stateDir, { limit: 200, strict: true }))
+  let retrospectiveCache = null
   const sevenDayRetrospective = (st, now = new Date()) => {
+    const versions = []
+    for (let offset = 0; offset < 14; offset++) {
+      const date = new Date(now); date.setDate(date.getDate() - offset)
+      try { versions.push(fileRevision(join(outDir, `${dayKey(date)}.md`))) } catch { versions.push('unreadable') }
+    }
+    let tokenRevision = ''
     let ledger = []
-    try { ledger = tokenLedgerSnapshot(stateDir, { limit: 200 }).entries || [] } catch { ledger = [] }
-    return buildSevenDayRetrospective({ now, tokenDays: st?.tokenDays || {}, ledger,
+    try { const s = retrospectiveTokenSnapshot(); tokenRevision = s.revision; ledger = s.value.entries || [] } catch { tokenRevision = 'unreadable' }
+    const key = JSON.stringify([dayKey(now), now.getTimezoneOffset(), st?.tokenDays || {}, tokenRevision, versions])
+    if (retrospectiveCache?.key === key) return retrospectiveCache.value
+    const value = buildSevenDayRetrospective({ now, tokenDays: st?.tokenDays || {}, ledger,
       readReport: (day) => {
         const file = join(outDir, `${day}.md`)
         let size
@@ -4060,6 +4311,8 @@ export function apply(ctx, config) {
         try { const bytes = Buffer.alloc(size); const n = readSync(fd, bytes, 0, size, 0); return bytes.subarray(0, n).toString('utf8') }
         finally { closeSync(fd) }
       } })
+    retrospectiveCache = { key, value }
+    return value
   }
 
   /* ────────── 🗨️ 桌宠「说话」通道（2026-10-28，把已有数据翻译成人话） ──────────
@@ -4388,7 +4641,7 @@ export function apply(ctx, config) {
     asr: installingAsr,
     feiyu: Boolean(feiyuLive?.size),
     background: Boolean(backgroundRun?.active),
-    video: Boolean(pv.status()?.running),
+    video: Boolean(pv.status({ details: false })?.running),
   })
   const runUpdateCheck = async ({ force = false } = {}) => {
     if (!force && updateCache.value && Date.now() - updateCache.at < 10 * 60_000) return updateCache.value
@@ -4488,8 +4741,9 @@ export function apply(ctx, config) {
     const readBvid = local?.progress?.phase === 'reflect' && local.progress.readBvids?.includes(local.progress.lastBvid)
       ? local.progress.lastBvid : ''
     const topic = [local?.topic || '', readBvid].filter(Boolean).join(' ')
-    const learned = learnInject(learnLedger(snapshot), { budget: 1600, mode: 'dafeiyu', context: topic || preferenceCfg.keywords,
-      requireTopic: true, rotationKey: String(opts.rotationKey || dayKey()) })
+    const summary = cachedLearningSummary(snapshot, opts.model)
+    const learned = buildLearningContext(learnLedger(snapshot), { budget: 1600, mode: 'dafeiyu', context: topic || preferenceCfg.keywords,
+      requireTopic: true, rotationKey: String(opts.rotationKey || dayKey()) }, summary?.summary || '')
     const lines = [
       characterPrompt(cfg),
       companionPrompt(cfg),
@@ -4599,7 +4853,10 @@ export function apply(ctx, config) {
     try {
       log(`评论复核开始（${why}）`)
       const r = await verifyRecent(stateDir, { log })
-      const f = appendVerifyToReport(stateDir, r.text)
+      const verifyDir = join(stateDir, 'verification')
+      mkdirSync(verifyDir, { recursive: true })
+      const f = join(verifyDir, `${shanghaiDay()}.md`)
+      atomicWriteFileSync(f, r.text)
       // ⭐ 2026-10-19：没有可核的记录时**别往 duty.log 里刷**（用户截图里看到同一句连了 4 行，
       //    那是每轮 90 秒后自动核一次 + 手动点，读起来像在报错 ✗）⇒ 只在有活干的时候记日志 ✓
       if (r.checked.length) log(`评论复核结束（${why}）：查了 ${r.checked.length} 条${f ? `，已写进 ${f}` : ''}`)
@@ -4618,26 +4875,8 @@ export function apply(ctx, config) {
    * ⚠️ 只在"报告本来该有却没有"时补（`reportLevel: off` 不补 ✓），不覆盖已有的报告 ✓。
    */
   const stubReportIfMissing = (code) => {
-    try {
-      if (String(cfg.reportLevel || 'full') === 'off') return
-      const f = join(outDir, `${dayKey()}.md`)
-      if (existsSync(f)) return
-      let tail = ''
-      try { tail = readFileSync(logFile, 'utf8').slice(-1500) } catch { /* 读不到就算了 */ }
-      writeFileSync(f, [
-        `# 刷B站 · ${dayKey()} —— 这一轮没写出报告`,
-        '',
-        `> ⚠️ 那一轮结束了，但没有生成正常报告（退出码 ${code}）。`,
-        '> 常见原因是它卡在某个工具上反复重试、或者把预算烧完了。下一轮它会重来。',
-        '> 下面附日志尾部，方便定位（插件数据目录里的 `duty.log` 有完整版）。',
-        '',
-        '```',
-        String(tail).trim(),
-        '```',
-        '',
-      ].join('\n'), 'utf8')
-      log('这一轮没写报告 ⇒ 宿主补了一份占位报告')
-    } catch (e) { log(`补占位报告失败：${e?.message ?? e}`) }
+    // Completion can request an incremental journal, but errors belong to duty.log.
+    if (String(cfg.reportLevel || 'full') !== 'off') void journalService?.tick().catch(error => log('日记整理暂未完成：' + String(error?.message || error)))
   }
 
   /**
@@ -4677,15 +4916,95 @@ export function apply(ctx, config) {
   let dutyRelayTimer = null
   let dutyContinuation = null
   let backgroundRun = null
-  const cancelDutyContinuation = () => {
+  let dutyHeartbeat = null, dutyLeaseJobId = '', runtimeDisposed = false
+  const runtimeLease = createRuntimeLease(join(stateDir, 'background-worker.json'))
+  const configuredBackgroundModel = () => {
+    if (cfg.backgroundModelId || cfg.modelId) return String(cfg.backgroundModelId || cfg.modelId)
+    const selected = ctx.get('agentDefaultModel')?.currentSelection?.()
+    return selected?.provider && selected?.model ? `${selected.provider}/${selected.model}` : ''
+  }
+  const runtimeGate = (st, model = configuredBackgroundModel(), kind = 'scroll') => {
+    const key = runtimeConfigurationKey(cfg, model)
+    const gates = [kind, ...Object.keys(st.backgroundRecovery || {}).filter(item => item !== kind)]
+      .map(item => recoveryGate(st.backgroundRecovery?.[item], key))
+    return gates.find(gate => gate.blocked) || gates.filter(gate => !gate.allowed).sort((a, b) => b.retryAt - a.retryAt)[0] || gates[0]
+  }
+  // A user-requested retry may recheck a repaired credential on the same route.
+  // Automatic ticks never clear the circuit breaker themselves.
+  const resetRouteRecovery = model => bumpState(st => {
+    const key = runtimeConfigurationKey(cfg, model), records = { ...st.backgroundRecovery }
+    for (const [name, row] of Object.entries(records)) if (row?.configKey === key) delete records[name]
+    return { backgroundRecovery: records }
+  })
+  const releaseDutyLease = runState => {
+    if (dutyLeaseJobId === runState.jobId) {
+      if (dutyHeartbeat) clearInterval(dutyHeartbeat)
+      dutyHeartbeat = null; dutyLeaseJobId = ''
+    }
+    try { runtimeLease.release(runState.jobId) } catch (error) { log('释放后台租约失败：' + String(error?.message || error)) }
+  }
+  const settleBackgroundRun = (runState, { success = false, stopped = false, failure = null } = {}) => {
+    releaseDutyLease(runState)
+    return bumpState(st => {
+      const patch = {}
+      const kind = runState.task === 'learn-review' ? 'review' : 'scroll'
+      if (failure || success) {
+        patch.backgroundRecovery = { ...(st.backgroundRecovery || {}) }
+        if (failure) patch.backgroundRecovery[kind] = recordRuntimeFailure(st.backgroundRecovery?.[kind], runState.configurationKey, failure)
+        else for (const [key, row] of Object.entries(patch.backgroundRecovery)) {
+          if (row?.configKey === runState.configurationKey) delete patch.backgroundRecovery[key]
+        }
+      }
+      if (runState.scheduleDay) patch.schedule = finishDailyRun(st.schedule, runState.jobId, { success, stopped, error: failure?.message || '' })
+      return patch
+    }).catch(error => log('保存后台完成状态失败：' + String(error?.message || error)))
+  }
+  const startDutyHeartbeat = runState => {
+    if (dutyHeartbeat) clearInterval(dutyHeartbeat)
+    dutyLeaseJobId = runState.jobId
+    dutyHeartbeat = setInterval(() => {
+      if (runtimeDisposed || dutyLeaseJobId !== runState.jobId || backgroundRun !== runState) return
+      try {
+        if (!runtimeLease.renew(runState.jobId)) {
+          runState.errorDetail = runtimeFailure({ code: 'LEASE_LOST' }, 'lease')
+          runState.error = runState.errorDetail.message
+          runState.stopReason = 'error'
+          if (dutyChild) terminateDutyChild(dutyChild)
+          else cancelDutyContinuation()
+          return
+        }
+        if (runState.scheduleDay) void bumpState(st => ({ schedule: renewDailyRun(st.schedule, runState.jobId, Date.now() + LEASE_TTL_MS) })).catch(() => {})
+      } catch (error) {
+        // Failing to refresh ownership must stop work, never silently run without a lease.
+        runState.errorDetail = runtimeFailure({ code: 'LEASE_LOST' }, 'lease')
+        runState.error = runState.errorDetail.message; runState.stopReason = 'error'
+        if (dutyChild) terminateDutyChild(dutyChild)
+        else cancelDutyContinuation()
+      }
+    }, LEASE_HEARTBEAT_MS)
+    dutyHeartbeat.unref?.()
+  }
+  const cancelDutyContinuation = (preserveJob = false) => {
     if (dutyRelayTimer) clearTimeout(dutyRelayTimer)
     dutyRelayTimer = null
     if (dutyContinuation) {
       dutyContinuation.runState.continuationPending = false
       dutyContinuation.runState.nextStartAt = 0
+      if (!preserveJob) void settleBackgroundRun(dutyContinuation.runState, { stopped: !runtimeDisposed && !automationDisposed })
     }
     dutyContinuation = null
   }
+  ctx.effect(() => () => {
+    runtimeDisposed = true
+    if (backgroundRun?.active) {
+      backgroundRun.stopReason = 'unload'
+      terminateDutyChild(dutyChild)
+      releaseDutyLease(backgroundRun)
+    }
+    cancelDutyContinuation()
+    if (dutyHeartbeat) clearInterval(dutyHeartbeat)
+    dutyHeartbeat = null
+  }, 'bili-duty: 后台租约与重试生命周期')
 
   /* ── 🐾 桌宠日志（pet-log.jsonl，2026-10-26 桌宠化改造）───────────────────────
    * 桌宠小窗不在 dsh 界面里，读不了 duty.log（那是排障日志，机房味太重）；
@@ -4816,7 +5135,7 @@ export function apply(ctx, config) {
   const revokeDutyGrant = () => { try { dutyGrant?.revoke() } catch {}; dutyGrant = null }
 
   const runDuty = (why = 'window', opts = {}) => {
-   let openedGrant = null, pendingLedgerId = ''
+   let openedGrant = null, pendingLedgerId = '', pendingLeaseId = ''
    try {
     refreshCfg()          // ⭐ 设置页刚改过的值要立刻生效（config 是就地改的，快照会过期）
     if (dutyChild) {
@@ -4826,7 +5145,7 @@ export function apply(ctx, config) {
     }
     // A deliberate new task supersedes the previous task's queued continuation.
     cancelDutyContinuation()
-    if (automationDisposed) return { ok: false, started: false, why, error: '插件正在停止' }
+    if (automationDisposed || runtimeDisposed) return { ok: false, started: false, why, error: '插件正在停止' }
     if (Number(opts._deadlineAt) > 0 && Number(opts._deadlineAt) <= Date.now()) return { ok: true, started: false, why, expired: true }
     /* ⭐ 会话鱼 ↔ 后台轮互斥（2026-10-28 审查补漏）：定时/时段入口早就挡了会话鱼，
      *    但 /run、/pet/start、bili_run 三个手动口直接进 runDuty —— 在这里统一拦，
@@ -4848,13 +5167,18 @@ export function apply(ctx, config) {
     }
     if (!run.model) throw new Error('后台模型未指定，宿主也没有默认模型；请先选一个模型，不会自动改用收费线路')
     splitModelRoute(run.model)
+    if (!opts.review && !cfg.overlayMcp) throw Object.assign(new Error('后台 B站工具未启用'), { code: 'BACKGROUND_TOOLS_DISABLED' })
+    const jobId = opts._jobId || `${process.pid}-${Date.now()}-${randomUUID()}`
+    if (!runtimeLease.acquire(jobId)) return { ok: false, started: false, busy: true, why, error: '另一个宿主实例正在运行后台任务' }
+    pendingLeaseId = jobId
     const dsh = resolveDsh()
     // ⭐ 找不到 dsh 就别硬跑：以前会退化成裸 `dsh` ⇒ spawn 失败、只留 exit 1 + 一串乱码 ✗
     if (dsh.missing) {
       const msg = '这一轮没跑：找不到 dsh。' + dsh.hint
       log(msg)
       try { if (!opts.review) stubReportIfMissing(1) } catch { /* 补不上也不影响这句话已经进日志 */ }
-      return { started: false, why, error: msg }
+      runtimeLease.release(jobId); pendingLeaseId = ''
+      return { started: false, why, error: msg, errorDetail: runtimeFailure({ code: 'ENOENT' }, 'startup') }
     }
     const overlay = ensureOverlay(run, opts.review)
     if (!overlay) throw new Error(opts.review ? '审核隔离配置写入失败' : '后台模型与工具配置写入失败，本轮未启动')
@@ -4871,12 +5195,17 @@ export function apply(ctx, config) {
     // 🐾 桌宠那轮（why 以 'pet' 开头）exit 时要报「跑了多少秒」：spawn 前自己掐表，
     //    不依赖任何宿主状态 —— exit 回调里只做减法，怎么都不会抛。
     const t0 = Date.now()
-    const runState = { ...run, id: `${process.pid}-${t0}-${Math.random().toString(16).slice(2)}`, task: opts.review ? 'learn-review' : 'scroll', why, startedAt: t0, deadlineAt: Number(opts._deadlineAt) || run.windowEndAt || (t0 + run.durationMinutes * 60_000), active: true, stopReason: '', requests: 0, toolCalls: 0, workCalls: 0, noProgressStreak: 0, unknownRequests: 0, usage: null, error: '' }
+    const runState = { ...run, id: `${process.pid}-${t0}-${Math.random().toString(16).slice(2)}`, jobId,
+      configurationKey: opts._configurationKey || runtimeConfigurationKey(cfg, run.model), scheduleDay: opts._scheduleDay || '',
+      task: opts.review ? 'learn-review' : 'scroll', why, startedAt: t0, deadlineAt: Number(opts._deadlineAt) || run.windowEndAt || (t0 + run.durationMinutes * 60_000), active: true, stopReason: '', requests: 0, toolCalls: 0, workCalls: 0, noProgressStreak: 0, unknownRequests: 0, usage: null, error: '', errorDetail: null }
     if (opts._browseContext && !opts.review) browseContexts.set(runState, structuredClone(opts._browseContext))
     const progress = detail => {
       if (detail.stage === 'model-start') runState.requests++
       if (detail.stage === 'tool-start') runState.toolCalls++
-      if (detail.stage === 'model-error') runState.error = redactRecordText(detail.text, { maxLength: 800 })
+      if (detail.stage === 'model-error' && !['user', 'time-limit', 'unload'].includes(runState.stopReason)) {
+        runState.errorDetail = runtimeFailure(detail, 'model-error')
+        runState.error = runState.errorDetail.message
+      }
       if (detail.stage === 'usage-unknown') {
         runState.unknownRequests++
         tokenTaskUpdate(stateDir, runState.ledgerId, { unknownRequests: runState.unknownRequests })
@@ -4887,6 +5216,7 @@ export function apply(ctx, config) {
     }
     const backgroundTools = opts.review || !cfg.overlayMcp ? [] : exposeBackgroundTools(backgroundToolRegistry, cfg, async (name, args, signal) => {
       signal.throwIfAborted()
+      if (!runtimeLease.owns(jobId)) throw Object.assign(new Error('后台执行租约已失效'), { code: 'LEASE_LOST' })
       refreshCfg()
       if (!mcpWhitelist().includes(name)) throw new Error('BACKGROUND_TOOL_DISABLED: 该动作的自动化开关已关闭')
       const execution = { signal, browseScope: runState, browsePreferences: run.browsePreferences }
@@ -4956,6 +5286,12 @@ export function apply(ctx, config) {
     dutyChild = child
     dutyGrant = openedGrant
     backgroundRun = runState
+    startDutyHeartbeat(runState)
+    if (!opts._automatic && !opts._jobId) void bumpState(st => {
+      const backgroundRecovery = { ...(st.backgroundRecovery || {}) }
+      for (const [key, row] of Object.entries(backgroundRecovery)) if (row?.configKey === runState.configurationKey) delete backgroundRecovery[key]
+      return { backgroundRecovery }
+    }).catch(() => {})
     try {
       const patch = { bgChildPid: child.pid, lastRunAt: new Date(t0).toISOString(), lastWhy: why }
       /* 同一时段沿用连续浏览起点；自然休息后由休息截止时间开启下一段，跨窗口重置。 */
@@ -4989,7 +5325,11 @@ export function apply(ctx, config) {
     child.on('close', (code, signal) => {
       if (finalized) return
       finalized = true; output.flush()
-      if (!runState.stopReason && (code !== 0 || runState.error)) runState.error = output.lastError || runState.error || `后台进程退出码 ${code}${signal ? '，信号 ' + signal : ''}`
+      if (!runState.stopReason && (code !== 0 || runState.error)) {
+        // Structured upstream metadata takes precedence over lossy stderr summaries.
+        runState.errorDetail ||= runtimeFailure(output.lastErrorDetail || { message: output.lastError }, 'process')
+        runState.error = runState.errorDetail.message
+      }
       if (!runState.stopReason) runState.stopReason = code === 0 && !runState.error ? 'exit' : 'error'
       const cleanExit = runState.stopReason === 'exit' && code === 0 && !runState.error
       const quickWithoutWork = cleanExit && Date.now() - t0 < 10_000 && !runState.workCalls
@@ -5012,9 +5352,9 @@ export function apply(ctx, config) {
       // 🐾 桌宠拉起的那一轮补一条 bg-done：桌宠小窗不读 duty.log，
       //    靠 pet-log.jsonl 知道「后台那轮跑完了、跑了多久、成没成」。
       //    petLog 自己兜错，这里绝不能再冒出异常（exit 回调没人接 ⇒ 会杀宿主）。
-      petLog('bg-done', { runId: runState.id, task: runState.task, why, model: run.model, code: code === null ? null : Number(code), seconds: Math.max(0, Math.round((Date.now() - t0) / 1000)), reason: runState.stopReason || 'exit', error: runState.error, requests: runState.requests, toolCalls: runState.toolCalls, tokenBudget: Number(run?.tokenBudget) || 0, tokens: measured || null, unknownRequests: runState.unknownRequests })
+      petLog('bg-done', { runId: runState.id, task: runState.task, why, model: run.model, code: code === null ? null : Number(code), seconds: Math.max(0, Math.round((Date.now() - t0) / 1000)), reason: runState.stopReason || 'exit', error: runState.error, errorDetail: runState.errorDetail, requests: runState.requests, toolCalls: runState.toolCalls, tokenBudget: Number(run?.tokenBudget) || 0, tokens: measured || null, unknownRequests: runState.unknownRequests })
       notifyFinished(code, runState.error)
-      if (opts.review) { rotateLogIfBig(); return }
+      if (opts.review) { void settleBackgroundRun(runState, { success: cleanExit, failure: runState.errorDetail }); rotateLogIfBig(); return }
       stubReportIfMissing(code)   // ⭐ 没写报告就补一份占位 —— 别让使用者什么都看不到
       rotateLogIfBig()            // ⭐ 日志别无声地长（三天 797KB ⇒ 一年约 100MB）
       // ⭐ 这一轮挑了几条：从今天的报告里数（上一轮挑的还在同一份文件里 ⇒ 数出来就是全天的账）
@@ -5073,14 +5413,18 @@ export function apply(ctx, config) {
         runState.nextStartAt = Date.now() + 2500
         dutyRelayTimer = setTimeout(() => {
           if (dutyContinuation !== continuation || backgroundRun !== runState) return
-          cancelDutyContinuation()
-          if (automationDisposed || runState.stopReason !== 'exit' || dutyChild || Date.now() >= runState.deadlineAt) return
+          cancelDutyContinuation(true)
+          if (automationDisposed || runtimeDisposed || runState.stopReason !== 'exit' || dutyChild || Date.now() >= runState.deadlineAt) {
+            void settleBackgroundRun(runState, { success: !automationDisposed && !runtimeDisposed && Date.now() >= runState.deadlineAt })
+            return
+          }
           try {
-            if (Number(readJson(dutyStateFile, {}).bgWindowHold) > Date.now()) return
-            runDuty(why, { ...opts, model: run.model, tokenBudget: run.tokenBudget, _deadlineAt: runState.deadlineAt,
+            if (Number(readJson(dutyStateFile, {}).bgWindowHold) > Date.now()) { void settleBackgroundRun(runState, { stopped: true }); return }
+            const next = runDuty(why, { ...opts, _jobId: runState.jobId, _configurationKey: runState.configurationKey, model: run.model, tokenBudget: run.tokenBudget, _deadlineAt: runState.deadlineAt,
               curiosity: run.curiosity, browsePreferences: run.browsePreferences, _browseContext: browseContexts.get(runState),
               _chain: chain, _noProgressStreak: runState.noProgressStreak, durationMinutes: remainMin })
-          } catch (e) { log(`接力开跑失败（不影响宿主）：${e?.message ?? e}`) }
+            if (!next.started) void settleBackgroundRun(runState, { failure: next.errorDetail || runtimeFailure(next.error || '续轮失败', 'startup') })
+          } catch (e) { void settleBackgroundRun(runState, { failure: runtimeFailure(e, 'startup') }); log(`接力开跑失败（不影响宿主）：${e?.message ?? e}`) }
         }, 2_500)
         dutyRelayTimer.unref?.()
       }
@@ -5088,6 +5432,9 @@ export function apply(ctx, config) {
        *    ⚠️ 接力发生的轮次**不是收工**（2.5 秒后就接着刷），绝不发小结，否则时段任务会
        *    每几分钟弹一次「我去睡了」。真收工 = 接力没发生（时限到/手动停/出错/保险丝耗尽）。 */
       if (!opts.review && !willContinue) {
+        const success = !runState.errorDetail && ['exit', 'time-limit'].includes(runState.stopReason)
+        void settleBackgroundRun(runState, { success, stopped: runState.stopReason === 'user',
+          failure: runState.errorDetail || (noProgressExhausted ? runtimeFailure('后台连续空转', 'progress') : null) })
         try {
           if (restUntil) {
             // The next stretch starts when this rest ends, rather than immediately resting again.
@@ -5120,6 +5467,9 @@ export function apply(ctx, config) {
       if (finalized) return
       finalized = true; output.flush()
       runState.stopReason = 'spawn-error'; runState.error = redactRecordText(e?.message ?? e, { maxLength: 800 })
+      runState.errorDetail = runtimeFailure(e, 'startup')
+      runState.error = runState.errorDetail.message
+      void settleBackgroundRun(runState, { failure: runState.errorDetail })
       dutyDone(); log(`刷B站起不来：${e?.message ?? e}`)
       try { tokenTaskEnd(stateDir, runState.ledgerId, { stopReason: 'spawn-error', code: null }) } catch { /* 收不上就算了 */ }
       petLog('error', { runId: runState.id, why, task: runState.task, model: run.model, error: runState.error })
@@ -5129,11 +5479,12 @@ export function apply(ctx, config) {
     return { ok: true, started: true, why, profile: cfg.headlessProfile, cwd, log: logFile, ...run, backgroundRun: { ...backgroundRun } }
    } catch (e) {
     try { openedGrant?.revoke() } catch {}
+    try { if (pendingLeaseId) runtimeLease.release(pendingLeaseId) } catch {}
     try { if (pendingLedgerId) tokenTaskEnd(stateDir, pendingLedgerId, { stopReason: 'spawn-error', code: null }) } catch {}
     const error = redactRecordText(e?.message ?? e, { maxLength: 800 })
     log(`刷B站开跑失败（${why}）：${error}`)
     petLog('error', { why, error })
-    return { ok: false, started: false, why, error }
+    return { ok: false, started: false, why, error, errorDetail: runtimeFailure(e, 'startup') }
    }
   }
 
@@ -5195,15 +5546,22 @@ export function apply(ctx, config) {
     } catch { return false }
   }
 
-  const scheduleSnapshot = (now = new Date()) => dailyScheduleStatus(cfg, readJson(dutyStateFile, {}).schedule || {}, now)
+  const scheduleSnapshot = (now = new Date(), snapshot) => {
+    const st = snapshot || readJson(dutyStateFile, {})
+    const result = dailyScheduleStatus(cfg, st.schedule || {}, now)
+    const gate = runtimeGate(st)
+    return { ...result, due: result.due && gate.allowed, blocked: gate.blocked, retryAt: gate.retryAt,
+      errorDetail: gate.errorDetail || null, lastError: gate.lastError || result.lastError,
+      nextRunAt: gate.blocked ? null : result.due && gate.retryAt > now.getTime() ? new Date(gate.retryAt).toISOString() : result.nextRunAt }
+  }
   let learnReviewRun = null
   let learnReviewItems = []
   let automationWork = null
   let automationDisposed = false
-  const learningReviewStatus = () => {
-    const saved = readJson(dutyStateFile, {}).learnReview || {}
+  const learningReviewStatus = (snapshot) => {
+    const saved = (snapshot || readJson(dutyStateFile, {})).learnReview || {}
     const live = learnReviewRun || {}
-    const ledger = learnLedger()
+    const ledger = learnLedger(snapshot)
     const running = Boolean(live.running)
     const counts = running ? learningReviewProgress(learnReviewItems, ledger) : {
       approved: Number(live.approved ?? saved.approved) || 0, rejected: Number(live.rejected ?? saved.rejected) || 0,
@@ -5220,6 +5578,8 @@ export function apply(ctx, config) {
       if (dutyChild) return { ok: false, started: false, busy: true, error: '后台任务尚未结束' }
       if (feiyuAnyActive()) return { ok: false, started: false, busy: true, error: '鲸鱼摸鱼会话正在运行，稍后再审核' }
       if (why === 'auto' && !cfg.learnAutoReview) return { ok: true, started: false, disabled: true }
+      if (why === 'auto' && !runtimeGate(readJson(dutyStateFile, {}), cfg.learnReviewModelId || configuredBackgroundModel(), 'review').allowed)
+        return { ok: true, started: false, deferred: true }
       const items = learningReviewBatch(learnLedger(), cfg.learnReviewBatchSize)
       if (!items.length) return { ok: true, started: false, empty: true }
       const batchKey = learningReviewKey(items)
@@ -5233,7 +5593,7 @@ export function apply(ctx, config) {
       const startedAt = new Date().toISOString()
       const review = { id, running: true, model: run.model, count: items.length, lastStartedAt: startedAt,
         lastFinishedAt: null, lastAttemptAt: Date.now(), lastError: '', approved: 0, rejected: 0, batchKey }
-      const r = runDuty('learn-review:' + why, { ...run, review: { manifestFile, items }, onFinish: async ({ code, error, seconds, runState }) => {
+      const r = runDuty('learn-review:' + why, { ...run, _automatic: why === 'auto', review: { manifestFile, items }, onFinish: async ({ code, error, seconds, runState }) => {
         try {
           const result = summarizeLearningReview(items, learnLedger(), { code, error, stopReason: runState.stopReason === 'exit' ? '' : runState.stopReason, previous, batchKey, model: runState.model })
           const { approved, rejected, remaining } = result
@@ -5251,6 +5611,8 @@ export function apply(ctx, config) {
         learnReviewItems = []
         learnReviewRun = { ...review, ...retry, running: false, lastFinishedAt: new Date().toISOString(), stopReason: 'spawn-error', lastError: r.error || retry.lastError }
         bumpState({ learnReview: learnReviewRun }).catch(e => log('保存审核状态失败：' + String(e?.message || e)))
+        if (!r.busy && r.error) void bumpState(st => ({ backgroundRecovery: { ...(st.backgroundRecovery || {}),
+          review: recordRuntimeFailure(st.backgroundRecovery?.review, runtimeConfigurationKey(cfg, run.model || configuredBackgroundModel()), r.errorDetail || runtimeFailure(r.error, 'startup')) } })).catch(() => {})
         return r
       }
       learnReviewItems = items
@@ -5267,10 +5629,28 @@ export function apply(ctx, config) {
       refreshCfg()
       if (dutyChild || dutyContinuation || feiyuAnyActive()) return { ok: true, busy: true }
       const now = new Date()
+      try {
+        const snapshot = readJson(dutyStateFile, {})
+        const windowDue = backgroundWindowLaunch(cfg, snapshot, now)
+        const scheduleDue = dailyScheduleStatus(cfg, snapshot.schedule || {}, now).due
+        if ((windowDue || scheduleDue) && runtimeGate(snapshot).allowed) await warmLearningSummary(cfg.backgroundModelId || cfg.modelId)
+      } catch { /* Summary is optional; existing contextual retrieval remains available. */ }
       const launch = await withStateLock(() => {
         if (automationDisposed) return null
         const st = readJson(dutyStateFile, {})
         if (Number(st.bgWindowHold) > now.getTime()) return null
+        const gate = runtimeGate(st)
+        if (!gate.allowed) return { ok: true, started: false, deferred: true, ...gate }
+        const failedStart = r => {
+          if (!r.started && !r.busy && !r.expired && r.error) {
+            const errorDetail = r.errorDetail || runtimeFailure(r.error, 'startup')
+            st.backgroundRecovery = { ...(st.backgroundRecovery || {}),
+              scroll: recordRuntimeFailure(st.backgroundRecovery?.scroll, runtimeConfigurationKey(cfg, configuredBackgroundModel()), errorDetail) }
+            st.schedule = { ...(st.schedule || {}), lastError: errorDetail.message }
+            writeJson(dutyStateFile, st)
+          }
+          return r
+        }
         /* ⭐ 2026-10-28 后台「时段」任务（使用者的原话：只要是在这段时间，他就一直刷）：
          *    配置了 backgroundWindowStart/End ⇒ 这是一条**常设指令**——时段内鱼一直在刷
          *   （一轮接一轮接力；提前收工、崩溃、重启 DSH、会话鱼收工，这里每一跳都会把鱼
@@ -5282,26 +5662,17 @@ export function apply(ctx, config) {
            *    「30 秒内刚拉起过就不重复」，把怪模型的最坏节奏钉在每分钟一轮以内。 */
           const lastLaunch = Number(st.bgWindowLastLaunch) || 0
           if (now.getTime() - lastLaunch < 30_000) return null
-          /* 🔒 审计 P2-6（2026-11-12）跨实例互斥：时段任务以前只有进程内 dutyChild 判空 +
-           *    30 秒节流，两个 DSH 实例共用家目录时同一时段会各开一条 headless（额度/报告/
-           *    账号节奏全面翻倍）。现在先在锁内认领 owner 标记（pid+时间戳）：别的实例
-           *    10 分钟内认领过 ⇒ 跳过（时段任务每轮接力都会刷新认领，10 分钟是接力间隔的
-           *    宽松上限）；超过 10 分钟视为原实例已死，本实例接管。daily schedule 的
-           *    startedDays 落盘去重与 peakValley 的 windows 落盘原本就有，这里补齐时段这条。 */
-          const owner = st.bgWindowOwner && typeof st.bgWindowOwner === 'object' ? st.bgWindowOwner : null
-          if (owner && Number(owner.at) > now.getTime() - 10 * 60_000 && Number(owner.pid) !== process.pid) return null
-          try { writeJson(dutyStateFile, { ...st, bgWindowLastLaunch: now.getTime(), bgWindowOwner: { pid: process.pid, at: now.getTime() } }) } catch { /* 节流记不住也只是多跑一轮 */ }
-          const r = runDuty('bg-window', { durationMinutes: Math.min(180, win.remainMin), windowEndAt: win.endAt })
+          // runDuty takes an exact per-job cross-process lease before writing its overlay.
+          const r = runDuty('bg-window', { _automatic: true, durationMinutes: Math.min(180, win.remainMin), windowEndAt: win.endAt })
+          if (!r.busy) { st.bgWindowLastLaunch = now.getTime(); writeJson(dutyStateFile, st) }
           if (r.started) { petLog('window-start', { endAt: win.endAt, remainMin: win.remainMin, model: r.model }); act('note', `进入后台时段，开始持续刷（还剩约 ${win.remainMin} 分钟）`) }
           else {
-            // 认领失败就交还所有权：别的实例（或下一跳）才能接管（审计 P2-6）
-            bumpState({ bgWindowOwner: null }).catch(() => {})
             if (r.error) petLog('window-error', { error: r.error })
           }
-          return r
+          return failedStart(r)
         }
         const schedule = dailyScheduleStatus(cfg, st.schedule || {}, now)
-        const scheduleDue = schedule.due && Date.now() - Number(st.schedule?.lastAttemptMs || 0) >= 180_000
+        const scheduleDue = schedule.due
         /* 🫧 闲聊泡泡：空闲时偶尔冒一句观察 —— 下一次开口时间抽好存进 state（不然每跳重抽
          *    随机数，等效恒为下限 2.2 小时）；免跑牌期间（用户说了「停」）绝不插话。 */
         if (!scheduleDue && cfg.idleChatter !== false && companionPolicy(cfg, now).chatterAllowed && !(Number(st.bgWindowHold) > now.getTime())) {
@@ -5315,22 +5686,21 @@ export function apply(ctx, config) {
           }
         }
         if (!scheduleDue) return null
-        const r = runDuty('schedule', { onSpawnError: async (error, runState) => {
-          await bumpState(fresh => ({ schedule: releaseDailyStart(fresh.schedule || {}, runState.id, error) }))
+        const r = runDuty('schedule', { _automatic: true, _scheduleDay: schedule.windowDay, onSpawnError: async (error, runState) => {
           petLog('schedule-error', { error }); act('error', '定时后台运行启动失败：' + error)
         } })
         const detail = { ...(st.schedule || {}), lastAttemptAt: now.toISOString(), lastAttemptMs: now.getTime() }
-        st.schedule = r.started ? markDailyStarted(detail, schedule.windowDay, now, r.backgroundRun.id) : { ...detail, lastError: r.error || '' }
+        st.schedule = r.started ? markDailyStarted(detail, schedule.windowDay, now, r.backgroundRun.jobId) : { ...detail, lastError: r.errorDetail?.message || r.error || '' }
         if (r.started) { st.count = (st.day === dayKey(now) ? Number(st.count || 0) : 0) + 1; st.lastRunAt = now.toISOString(); st.lastWhy = 'schedule'; st.day = dayKey(now) }
         try { writeJson(dutyStateFile, st) } catch (e) { if (r.started) terminateDutyChild(dutyChild); throw e }
         if (r.started) {
           petLog('schedule-start', { windowDay: schedule.windowDay, model: r.model, deadlineAt: r.backgroundRun.deadlineAt })
           act('note', `每日定时后台运行已启动（${schedule.windowDay} 窗口）`)
         } else if (r.error) petLog('schedule-error', { error: r.error })
-        return r
+        return failedStart(r)
       })
       if (launch?.started) return launch
-      const review = startLearningReview('auto')
+      const review = { ok: true, independent: true, running: learningPipeline?.snapshot()?.running || false }
       return { ok: true, schedule: launch, review }
     })().catch(e => { log('自动调度这一跳失败（已兜住）：' + String(e?.stack || e)); return { ok: false, error: String(e?.message || e) } }).finally(() => { automationWork = null })
     return automationWork
@@ -5347,6 +5717,7 @@ export function apply(ctx, config) {
       if (feiyuAnyActive()) return
       const now = new Date()
       const st = readJson(dutyStateFile, {})
+      if (!runtimeGate(st).allowed) return
       const today = dayKey(now)
       // An enabled browsing window is independent of digest selections and report output.
       if (Number(st.bgWindowHold) > now.getTime()) return
@@ -5372,8 +5743,13 @@ export function apply(ctx, config) {
             count: (Number(fresh.count) || 0) + 1, lastRunAt: now.toISOString(), lastWhy: k }
         }).then(async () => {
           if (!claimed) return
-          const result = runDuty(`window:${k}`, { onSpawnError: releaseClaim })
-          if (!result.started) await releaseClaim()
+          await warmLearningSummary(cfg.backgroundModelId || cfg.modelId)
+          const result = runDuty(`window:${k}`, { _automatic: true, onSpawnError: releaseClaim })
+          if (!result.started) {
+            await releaseClaim()
+            if (!result.busy && result.error) await bumpState(fresh => ({ backgroundRecovery: { ...(fresh.backgroundRecovery || {}),
+              scroll: recordRuntimeFailure(fresh.backgroundRecovery?.scroll, runtimeConfigurationKey(cfg, configuredBackgroundModel()), result.errorDetail || runtimeFailure(result.error, 'startup')) } }))
+          }
         })
           .catch((e) => log(`记这一轮失败（不影响开跑）：${e?.message ?? e}`))
         return
@@ -5446,6 +5822,27 @@ export function apply(ctx, config) {
   const writeFeiyuLog = (v) => {
     try { writeFileSync(FEIYU_FILE, JSON.stringify({ sessions: (v.sessions || []).slice(-30) }, null, 2), 'utf8') } catch { /* 记不上不影响刷 */ }
   }
+  const writeFeiyuUsageCheckpoint = (agent, live, event) => {
+    if (!agent?.id || !live?.goalId) return
+    const previous = readFeiyuLog()
+    const run = Object.fromEntries(Object.keys(RUN_DEFAULTS).map(key => [key, live[key]]).filter(([, value]) => value !== undefined))
+    const settled = ['pause', 'segment-end', 'clear'].includes(event)
+    previous.sessions.push({
+      at: new Date().toISOString(), event, sessionId: String(agent.id), goalId: String(live.goalId),
+      ...run, startedAt: Number(live.startedAt) || 0, deadlineAt: Number(live.deadlineAt) || 0,
+      model: String(live.model || currentModel(agent) || ''), modelOverride: String(live.modelOverride || ''),
+      runStartedAt: Number(live.startedAt) || 0,
+      tokensAtStart: Number(live.tokensAtStart) || 0, tokenSnapshotAtStart: live.tokenSnapshotAtStart || null,
+      tokensSeen: Number(live.tokensSeen) || 0, segmentUsage: live.segmentUsage || null,
+      segmentEnded: live.segmentEnded === true,
+      usageOffset: settled ? (goalUsage(agent, live) ?? live.usageOffset ?? zeroUsage()) : (live.usageOffset ?? zeroUsage()),
+      ledgerId: String(live.ledgerId || ''), browsePreferences: live.browsePreferences || null,
+      learningSummary: String(live.learningSummary || '').slice(0, 1600),
+      learningSummaryKey: String(live.learningSummaryKey || '').slice(0, 120),
+      ...(live.curiosity ? { curiosity: live.curiosity } : {}),
+    })
+    writeFeiyuLog(previous)
+  }
 
   /**
    * ⭐ 重启后认领：`feiyuLive` 只活在内存里，进程一重启就空了，
@@ -5469,8 +5866,10 @@ export function apply(ctx, config) {
       if (existing.deadlineTimer) clearTimeout(existing.deadlineTimer)
       feiyuLive.delete(agent.id)
     }
-    if (g.phase !== 'active') return null
-    const last = [...(readFeiyuLog().sessions || [])].reverse().find((s) => s && s.event === 'start' && s.goalId === g.id && (!s.sessionId || s.sessionId === agent.id))
+    if (!['active', 'paused'].includes(g.phase)) return null
+    const last = [...(readFeiyuLog().sessions || [])].reverse().find((s) => s
+      && ['start', 'progress', 'resume', 'pause', 'segment-end', 'adopt', 'reopen', 'reset', 'clear'].includes(s.event)
+      && s.goalId === g.id && (!s.sessionId || s.sessionId === agent.id))
     const run = resolveRunOptions(cfg, 'session', last || {})
     if (last?.curiosity && typeof last.curiosity === 'object' && !Array.isArray(last.curiosity)) {
       // Restore the original choice, including its then-current finding, rather than consulting today's board.
@@ -5484,13 +5883,53 @@ export function apply(ctx, config) {
       run.curiosity = freeze(structuredClone(last.curiosity))
     }
     feiyuAgent = agent
+    const tokenSnapshot = tokenSnapshotOf(agent)
+    const savedOffset = last?.usageOffset
+    let usageOffset = savedOffset === null ? null : savedOffset && typeof savedOffset === 'object'
+      && [savedOffset.input, savedOffset.output, savedOffset.total].every(value => Number.isFinite(Number(value)) && Number(value) >= 0)
+      ? { input: Number(savedOffset.input), output: Number(savedOffset.output), total: Number(savedOffset.total) }
+      : zeroUsage()
+    let tokenSnapshotAtStart = tokenSnapshot
+    const tokenSegments = tokenTaskHistory(stateDir, { sessionId: agent.id, goalId: g.id })
+    const openSegment = tokenSegments.filter(entry => !entry.endedAt).at(-1)
+    const closedSegments = tokenSegments.filter(entry => entry.id !== openSegment?.id)
+    const sumSegments = rows => {
+      let sum = zeroUsage()
+      for (const entry of rows) {
+        if (entry.tokensUnknown || Number(entry.unknownRequests) > 0 || !entry.tokens) return null
+        sum = addUsage(sum, entry.tokens)
+      }
+      return sum
+    }
+    if (tokenSegments.length) {
+      usageOffset = sumSegments(closedSegments)
+      if (openSegment) {
+        tokenSnapshotAtStart = openSegment.baseline || last?.tokenSnapshotAtStart || tokenSnapshot
+        const inFlightUsage = tokenSnapshotAtStart ? tokenDifference(tokenSnapshot, tokenSnapshotAtStart) : null
+        if (!openSegment.endedAt) tokenTaskEnd(stateDir, openSegment.id, {
+          rounds: Number(g.roundsStarted) || 0, tokens: inFlightUsage,
+          stopReason: 'plugin-reload', unknownRequests: inFlightUsage ? 0 : 1,
+        })
+        usageOffset = addUsage(usageOffset, inFlightUsage)
+      } else usageOffset = sumSegments(tokenSegments)
+    } else if (!last?.ledgerId) {
+      // Old releases did not attach token rows to durable goal IDs. Their past
+      // usage cannot be reconstructed without guessing, so preserve unknown.
+      usageOffset = null
+    }
+    // Adoption starts a new measurable segment at the current meter snapshot.
+    // When the goal is disarmed, keep it closed until explicit user resume.
+    tokenSnapshotAtStart = tokenSnapshot
+    const segmentEnded = Boolean(!tokenSnapshot || g.activation !== 'armed')
     const live = {
       session: agent.session, goalId: g.id, interventionVersion: 0, recoveryIntervened: false,
       continuationState: undefined, workAtStart: Number(browseContexts.get(agent)?.workVersion) || 0,
-      startedAt: last?.at ? Date.parse(last.at) || Date.now() : Date.now(),
-      rounds: 0, tokensAtStart: Number.isFinite(last?.tokensAtStart) ? last.tokensAtStart : tokensOf(agent).total, tokensSeen: tokensOf(agent).total,
-      tokenSnapshotAtStart: last?.tokenSnapshotAtStart || tokenSnapshotOf(agent),
-      usageOffset: last?.usageOffset || zeroUsage(), segmentEnded: false, segmentUsage: null,
+      startedAt: Number.isFinite(last?.runStartedAt) ? last.runStartedAt : (last?.at ? Date.parse(last.at) || Date.now() : Date.now()),
+      rounds: 0, tokensAtStart: Number.isFinite(last?.tokensAtStart) ? last.tokensAtStart : tokensOf(agent).total,
+      tokensSeen: tokenSnapshot?.total || 0, tokenSnapshotAtStart,
+      usageOffset, segmentEnded, segmentUsage: segmentEnded ? zeroUsage() : zeroUsage(),
+      learningSummary: String(last?.learningSummary || '').slice(0, 1600),
+      learningSummaryKey: String(last?.learningSummaryKey || '').slice(0, 120),
       ...run, deadlineAt: Number.isFinite(last?.deadlineAt) ? last.deadlineAt : (run.durationMinutes ? Date.now() + run.durationMinutes * 60_000 : 0),
       browsePreferences: snapshotBrowseSettings(last?.browsePreferences || cfg),
       model: currentModel(agent), stoppedAt: 0, stopReason: '', adopted: true,
@@ -5498,15 +5937,19 @@ export function apply(ctx, config) {
     }
     feiyuLive.set(agent.id, live)
     armFeiyuDeadline(agent, live)
-    // 🧾 认领的任务也要有一条账（adopted 标记：起点 token 是从 feiyu.json 兜底的，只作参考）
-    try {
+    // Reuse no previous segment after reload. Do not start the next segment
+    // while the durable goal is disarmed; the user may chat before resuming.
+    if (!live.segmentEnded) try {
       const entry = tokenTaskStart(stateDir, {
         kind: 'session', label: tokenTaskLabel('session'),
+        sessionId: agent.id, goalId: g.id, baseline: tokenSnapshot,
         model: currentModel(agent), budget: Number(run.tokenBudget) || 0,
         maxRounds: Number(g.maxGoalRounds) || 0, why: 'adopt', adopted: true,
+        tokensUnknown: !tokenSnapshot || usageOffset === null,
       })
       live.ledgerId = entry?.id || ''
     } catch { /* 账本开不了户不影响认领 */ }
+    writeFeiyuUsageCheckpoint(agent, live, 'adopt')
     log(`🐟 认领了一个重启前就在跑的鲸鱼摸鱼 goal：${g.id}（已跑 ${g.roundsStarted} 轮）`)
     act('adopt', `接上了一个重启前就在跑的 goal（已跑 ${g.roundsStarted} 轮）`)
     return live
@@ -5720,7 +6163,8 @@ export function apply(ctx, config) {
   const zeroUsage = () => ({ input: 0, output: 0, total: 0 })
   const goalSegmentUsage = (agent, live) => !live ? null : live.segmentEnded
     ? live.segmentUsage : tokenDifference(tokenSnapshotOf(agent), live.tokenSnapshotAtStart)
-  const goalUsage = (agent, live) => live ? addUsage(live.usageOffset || zeroUsage(), goalSegmentUsage(agent, live)) : null
+  const goalUsage = (agent, live) => live
+    ? addUsage(live.usageOffset === undefined ? zeroUsage() : live.usageOffset, goalSegmentUsage(agent, live)) : null
   const sampleGoalUsage = (agent, live, rounds, endReason = '') => {
     if (!live || live.segmentEnded) return
     const snapshot = tokenSnapshotOf(agent)
@@ -5739,7 +6183,11 @@ export function apply(ctx, config) {
     if (endReason) {
       live.segmentEnded = true
       tokenTaskEnd(stateDir, live.ledgerId, { ...patch, stopReason: endReason })
-    } else tokenTaskUpdate(stateDir, live.ledgerId, patch)
+      writeFeiyuUsageCheckpoint(agent, live, endReason === 'clear' ? 'clear' : 'segment-end')
+    } else {
+      tokenTaskUpdate(stateDir, live.ledgerId, patch)
+      writeFeiyuUsageCheckpoint(agent, live, 'progress')
+    }
   }
   /**
    * 🩹 2026-11-14 真机事故（会话 3cd15b67）：goal 刚 create 的几秒里，从 `goals.get()`
@@ -5754,7 +6202,7 @@ export function apply(ctx, config) {
   const reopenGoalSegment = (agent, live, goal) => {
     if (!live?.segmentEnded || live.stoppedAt) return false
     let active = false
-    try { active = goal?.phase === 'active' } catch { active = false }
+    try { active = goal?.phase === 'active' && goal?.activation === 'armed' } catch { active = false }
     if (!active) return false
     const frozen = Number(live.segmentUsage?.total) || 0
     if (frozen > 0) {
@@ -5768,24 +6216,28 @@ export function apply(ctx, config) {
     live.segmentEnded = false
     try {
       const entry = tokenTaskStart(stateDir, { kind: 'session', label: tokenTaskLabel('session'),
+        sessionId: agent.id, goalId: live.goalId, baseline: live.tokenSnapshotAtStart,
         model: currentModel(agent), budget: Number(live.tokenBudget) || 0,
         maxRounds: Number(live.maxRounds) || 0, why: 'reopen' })
       live.ledgerId = entry?.id || ''
     } catch { /* 开不了户不影响计量 */ }
+    writeFeiyuUsageCheckpoint(agent, live, 'reopen')
     log('🐟 任务用量段曾被提前冻结，已重开（goal 仍在 active）')
     return true
   }
   const resumeGoalUsage = (agent, live, goal) => {
     if (!live?.segmentEnded) return
-    live.usageOffset = goalUsage(agent, live) || zeroUsage()
+    live.usageOffset = goalUsage(agent, live)
     const snapshot = tokenSnapshotOf(agent)
     live.tokenSnapshotAtStart = snapshot
     live.tokensAtStart = snapshot?.total || 0; live.tokensSeen = snapshot?.total || 0
     live.segmentUsage = snapshot ? zeroUsage() : null; live.segmentEnded = false
     const entry = tokenTaskStart(stateDir, { kind: 'session', label: tokenTaskLabel('session'), why: 'resume',
+      sessionId: agent.id, goalId: live.goalId, baseline: snapshot,
       model: currentModel(agent), budget: Number(live.tokenBudget) || 0,
-      maxRounds: Number(goal.maxGoalRounds) || 0, tokensUnknown: !snapshot })
+      maxRounds: Number(goal.maxGoalRounds) || 0, tokensUnknown: !snapshot || live.usageOffset === null })
     live.ledgerId = entry?.id || ''
+    writeFeiyuUsageCheckpoint(agent, live, 'resume')
   }
   const sessionContinuationRun = (agent, live) => {
     let totalTokensUsed
@@ -5881,6 +6333,7 @@ export function apply(ctx, config) {
   const beginBrowsingTurn = (agent, turn) => {
     if (!agent?.id || !agent.session) return
     if (!isFishExecution({ agent })) return
+    conversationProgress.start(agent.session)
     const live = feiyuLive.get(agent.id)
     if (live?.session === agent.session && turn !== undefined && live.turnEvidence?.turn !== turn) {
       live.turnEvidence = { turn, workVersion: Number(browseContexts.get(agent)?.workVersion) || 0 }
@@ -5947,9 +6400,13 @@ export function apply(ctx, config) {
     }, '鲸鱼续轮用户介入')
     onEvent('session/event', (session, event) => {
       try {
-        if (!['user/message', 'turn/start', 'turn/end'].includes(event?.type)) return
+        if (!['user/message', 'assistant/message', 'turn/start', 'turn/end'].includes(event?.type)) return
         const agent = (ctx.get('agents')?.list?.() ?? []).find(candidate => candidate.session === session)
         if (!agent) return
+        if (event.type === 'assistant/message') {
+          if (isFishExecution({ agent })) conversationProgress.spoke(agent.session, event.data?.message || event.data)
+          return
+        }
         const live = feiyuLive.get(agent.id)
         if (event.type === 'user/message') {
           if (event.data?.source?.kind === 'user' && live?.session === session) {
@@ -6187,6 +6644,8 @@ export function apply(ctx, config) {
       if (run.model && !mo.applied) return { ok: false, error: '模型没切上：' + String(mo.error || mo.reason) }
       const g = goals.create(agent, { objective, maxGoalRounds: maxRounds })
       browseContexts.delete(agent)
+      conversationProgress.delete(agent.session)
+      conversationProgress.start(agent.session)
       finishManualBrowsing(agent, 'goal-start')
       renewStickerSession(agent)
       feiyuAgent = agent
@@ -6195,6 +6654,8 @@ export function apply(ctx, config) {
         continuationState: undefined, workAtStart: 0,
         startedAt: Date.now(), rounds: 0, tokensAtStart: tokensOf(agent).total, tokensSeen: tokensOf(agent).total,
         tokenSnapshotAtStart: tokenSnapshotOf(agent), usageOffset: zeroUsage(), segmentEnded: false, segmentUsage: null,
+        learningSummary: String(opts.learningSummary || '').slice(0, 1600),
+        learningSummaryKey: String(opts.learningSummaryKey || '').slice(0, 120),
         ...run, model: currentModel(agent), stoppedAt: 0, stopReason: '',
         deadlineAt: run.durationMinutes ? Date.now() + run.durationMinutes * 60_000 : 0,
         maxRounds, lastLoggedRound: 0,
@@ -6204,15 +6665,16 @@ export function apply(ctx, config) {
       try {
         const entry = tokenTaskStart(stateDir, {
           kind: 'session', label: tokenTaskLabel('session'),
+          sessionId: agent.id, goalId: g.id, baseline: feiyuLive.get(agent.id).tokenSnapshotAtStart,
           model: currentModel(agent), budget: Number(run.tokenBudget) || 0,
           maxRounds, why: 'session', adopted: false,
         })
         feiyuLive.get(agent.id).ledgerId = entry?.id || ''
         bumpActiveDay()
       } catch (e) { log(`任务账本开户失败（不影响开刷）：${e?.message ?? e}`) }
-      const dbg = readFeiyuLog()
-      dbg.sessions.push({ at: new Date().toISOString(), event: 'start', sessionId: agent.id, goalId: g.id, ...run, tokensAtStart: feiyuLive.get(agent.id).tokensAtStart, tokenSnapshotAtStart: feiyuLive.get(agent.id).tokenSnapshotAtStart, deadlineAt: feiyuLive.get(agent.id).deadlineAt, model: currentModel(agent), modelOverride: mo })
-      writeFeiyuLog(dbg)
+      const live = feiyuLive.get(agent.id)
+      live.modelOverride = mo.applied ? `${mo.provider}/${mo.model}` : ''
+      writeFeiyuUsageCheckpoint(agent, live, 'start')
       log(`🐟 鲸鱼摸鱼模式开跑：goal=${g.id} 轮数上限=${maxRounds} 模型=${currentModel(agent) || '(本会话默认)'}`)
       act('start', `开刷：最多 ${maxRounds} 轮 · 模型 ${currentModel(agent) || '本会话默认'}`)
       return {
@@ -6293,6 +6755,8 @@ export function apply(ctx, config) {
     }
     try {
       const out = goals.resume(agent, goalRef(g))
+      conversationProgress.delete(agent.session)
+      conversationProgress.start(agent.session)
       finishManualBrowsing(agent, 'goal-start')
       renewStickerSession(agent)
       log(`🐟 鲸鱼摸鱼模式继续：goal=${g.id}`)
@@ -6360,6 +6824,7 @@ export function apply(ctx, config) {
   // not sufficient: disarm only a stale fish goal before the next request.
   const enforceModeBoundary = agent => {
     if (!agent || personaScope(resolveSessionPreset(ctx, agent), null).enabled) return
+    if (agent.session) conversationProgress.delete(agent.session)
     roleTools.detach(agent)
     cancelStickerSession(agent)
     finishManualBrowsing(agent, 'mode-exit')
@@ -6497,22 +6962,12 @@ export function apply(ctx, config) {
     const sp = ctx.get('systemPrompt')
     if (sp && typeof sp.section === 'function') {
       const order = (() => { try { return Number(sp.getSectionOrder?.('PLAN_POLICY')) || 600 } catch { return 600 } })() + 3
-      ctx.effect(() => sp.section({
-        name: 'bili:dafeiyu',
-        order,
-        // ⚠️ 2026-11-10：`interpolate: false` 必须留着。
-        //    dsh-system-prompt 的 interpolate() 会把这一段里所有 `{{名字}}` 当提示词变量去查，
-        //    查不到就**直接 throw**（unknown prompt variable "{{cwd}}" in section "…"），
-        //    整轮 prompt 组装跟着失败 —— 表现就是"选了模式就起不来"。
-        //    这段文字全是插件自己算出来的（人格/soul/陪伴档位/实时配额），本来就不该参与变量替换；
-        //    关掉后即使以后有人在文案里写出 `{{` 也不会把整轮对话炸掉。
-        interpolate: false,
-        text: (context) => {
+      let nativeLiveContext = typeof sp.context === 'function'
+      const fishPrompt = (context, liveContext = false) => {
           // ⚠️ 宿主 sp.js 调这个 text 函数时**没有** try/catch ⇒ 这里抛一下会让整轮 prompt 组装失败。
           //    里面的 refreshCfg / countMomentsToday / countPickedToday / adoptFeiyu 都有各自的兜底，
           //    但多包一层几乎零成本，换「插件出错也绝不影响正常对话」。
           try {
-          refreshCfg()
           const agent = context?.agent
           // ⭐⭐ 2026-10-21：人格**只在鲸鱼摸鱼模式里生效**（选了鱼模式预设，或者这个会话真的在刷）。
           //    以前是无条件注入的 ⇒ 使用者在别的项目里聊天也被塞一嘴鱼味。
@@ -6539,11 +6994,21 @@ export function apply(ctx, config) {
             phase: 'active', activation: 'armed', objective: FEIYU_MARK,
           } : null)
           if (!scope.enabled) return ''
+          refreshCfg()
+          const parts = liveContext ? [] : ['🐟 鲸鱼摸鱼模式', characterPrompt(cfg), browsingChatGuide(cfg)]
+          if (!liveContext && !hasCustomPersona(cfg)) parts.push('【当前陪伴档位】' + interactionStyleGuide(cfg.interactionStyle))
+          // Keep the reusable system prefix independent of browsing, memory and
+          // quota changes. The host appends changed runtime context to history.
+          // Older hosts retain the complete prompt through the legacy path.
+          if (!liveContext && nativeLiveContext) return parts.join('\n')
           const promptSnapshot = readJson(dutyStateFile, {})
           const promptNow = new Date()
           if (!live && agent) live = adoptFeiyu(agent)
-          const parts = ['🐟 鲸鱼摸鱼模式', characterPrompt(cfg), companionPrompt(cfg), browsingChatGuide(cfg)]
-          if (!hasCustomPersona(cfg)) parts.push('【当前陪伴档位】' + interactionStyleGuide(cfg.interactionStyle))
+          parts.push(companionPrompt(cfg))
+          const progressHint = conversationProgress.hint(agent?.session, {
+            active: reallyRunning || Boolean(agent && manualBrowsing.get(agent.id)?.active), custom: hasCustomPersona(cfg),
+          })
+          if (progressHint) parts.push(progressHint)
           /* 🕐 时间感（2026-10-21 加）—— 模型没有时钟。
            * ⚠️ 2026-11-14：这里**只给时段**（凌晨/清早/上午/…+星期），不给分钟。
            *    分钟级的时间由工具回执的 `live` 快照给（`buildLiveSnapshot`）——
@@ -6590,27 +7055,21 @@ export function apply(ctx, config) {
             } catch { /* 镜子算不出来就当没照 —— 不能让这一轮挂掉 */ }
           }
           try {
-            const learned = learnInject(learnLedger(promptSnapshot), learningOptions({ agent }))
+            const currentLedger = learnLedger(promptSnapshot)
+            const summary = live?.learningSummary && live.learningSummaryKey === approvedLearningKey(currentLedger)
+              ? learningSummaryBlock(live.learningSummary)
+              : reallyRunning ? learningSummaryBlock(cachedLearningSummary(promptSnapshot, currentModel(agent))?.summary || '') : ''
+            const learned = buildLearningContext(currentLedger, learningOptions({ agent }))
             if (learned.text) parts.push(learned.text)
+            if (reallyRunning && summary) parts.push(summary)
           } catch { /* Learning is optional; it cannot break a conversation. */ }
           try {
             const hint = !reallyRunning || !live?.curiosity
               ? curiosityPrompt(promptSnapshot.curiosity, { rotationKey: `${agent?.id || ''}:${dayKey(promptNow)}` }) : ''
             if (hint) parts.push(hint)
           } catch { /* A damaged optional board cannot break normal conversation. */ }
-          /* 🔴 2026-11-14 缓存修复：`【这次刷到哪里】`（每次工具调用都变）和分钟级时钟
-           *    **不再进系统提示词**；它们改由工具回执里的 `browse_progress` / `live` 提供。
-           *
-           *    为什么必须搬：这一段在 order≈603，落在整份 14k 字提示词的第 1400 字 ——
-           *    在这里改一个数字，后面 12.7k 字全部作废。真机实测（会话 2cfca52b，266 次请求）：
-           *      · 提示词**没变**的请求：命中 80.3%
-           *      · 提示词**变了**的请求：命中 6.8%（164 次正好 0）
-           *    204 对相邻请求里 155 对因【这次刷到哪里】变、95 对因时钟变 ⇒ 命中率 26%。
-           *
-           *    现在只留 `buildStableBrief`（配额/开关/说说余量）——它只在真的挑了片、发了说说、
-           *    改了设置时变，一天几十次，不再是"每次工具调用都变"。
-           *    ⚠️ 别把进度和分钟级时钟再加回这里 —— 加回来就是命中率腰斩。
-           */
+          // Quotas and recent openings change on successful sends too, so they
+          // belong to runtime context along with topical recall and soul notes.
           if (live && !live.stoppedAt && reallyRunning) {
             try {
               parts.push(buildStableBrief({
@@ -6622,8 +7081,18 @@ export function apply(ctx, config) {
           }
           return parts.join('\n')
           } catch { return '' }   // 兜住：宁可这一轮没有鲸鱼摸鱼/人设段，也不能让整轮请求组装炸掉
-        },
-      }), 'bili-duty: 🐟 鲸鱼摸鱼模式提示词')
+      }
+      ctx.effect(() => sp.section({ name: 'bili:dafeiyu', order, interpolate: false,
+        text: context => fishPrompt(context) }), 'bili-duty: 🐟 鲸鱼摸鱼模式提示词')
+      if (nativeLiveContext) {
+        try {
+          ctx.effect(() => sp.context({ name: 'bili:dafeiyu-live', order, interpolate: false,
+            text: context => fishPrompt(context, true) }), 'bili-duty: 鲸鱼实时上下文')
+        } catch (error) {
+          nativeLiveContext = false
+          log('宿主实时上下文不可用，保留完整提示词兼容路径：' + String(error?.message || error))
+        }
+      }
     }
   } catch (e) { log(`鲸鱼摸鱼提示词没挂上（不影响刷）：${e?.message ?? e}`) }
 
@@ -6652,6 +7121,7 @@ export function apply(ctx, config) {
         // ⭐ 重启后第一次 idle 就把老 goal 认领回来，否则 `!live` 一路 return ⇒ 预算永远不生效
         const live = feiyuLive.get(agent.id) || adoptFeiyu(agent)
         if (!live || live.stoppedAt) return
+        void warmLearningSummary(currentModel(agent)).catch(() => {})
         queueSessionContinuation(agent, live)
         importLegacyActivity()
         for (const name of ['soul.md', 'voice.md']) {
@@ -6768,7 +7238,7 @@ export function apply(ctx, config) {
       name: 'feiyu',
       description: '🐟 鲸鱼摸鱼模式：开始 / 停止 / 继续 / 状态 / 收台子',
       input: { hint: '[start|stop|resume|status|clear]', attachments: false },
-      handler: ({ agent, rawInput }) => {
+      handler: async ({ agent, rawInput }) => {
         if (!personaScope(resolveSessionPreset(ctx, agent), null).enabled) return { kind: 'error', text: '此命令仅在鲸鱼摸鱼模式内可用，请先切换模式。' }
         const sub = String(rawInput || '').trim().toLowerCase() || 'start'
         try {
@@ -6788,7 +7258,8 @@ export function apply(ctx, config) {
             const r = feiyuClear(agent)
             return { kind: r.ok ? 'success' : 'error', text: r.ok ? `🐟 台子收了${r.wasPhase ? `（原来是 ${r.wasPhase}，跑了 ${r.rounds} 轮）` : ''}。` : `🐟 收不了：${r.error}` }
           }
-          const r = feiyuStart(agent)
+          const learning = learningForStart(cfg.sessionModelId || cfg.modelId || currentModel(agent))
+          const r = feiyuStart(agent, learning?.ok ? { learningSummary: learning.summary, learningSummaryKey: learning.key } : {})
           if (r.ok) return { kind: 'success', text: `🐟 鲸鱼摸鱼模式开跑（goal ${r.goalId}，最多 ${r.maxRounds} 轮）。它会在每轮结束时自己接着刷；说「停」我就停。` }
           return { kind: 'error', text: `🐟 开不了：${r.hint || r.error}` }
         } catch (e) { return { kind: 'error', text: `🐟 出错了：${e?.message ?? e}` } }
@@ -7037,9 +7508,9 @@ export function apply(ctx, config) {
     } catch { /* 轮转失败不该影响跑一轮 */ }
   }
   let installingAsr = false
-  const asrInstallSnapshot = () => {
+  const asrInstallSnapshot = (snapshot) => {
     try {
-      const state = readJsonFileSync(dutyStateFile, {})
+      const state = snapshot || readJsonFileSync(dutyStateFile, {})
       if (!state || typeof state !== 'object' || Array.isArray(state)) throw new Error('invalid state')
       const saved = state.asrInstall
       if (saved === undefined) return { state: 'unknown', phase: '', ok: null, running: false, error: '' }
@@ -7048,7 +7519,7 @@ export function apply(ctx, config) {
       return saved
     } catch { return { state: 'failed', phase: 'state', ok: false, running: false, error: '转写安装状态损坏，未按就绪处理；请检查本地 state.json' } }
   }
-  const asrEnvironment = () => inspectAsrEnvironment(asrDir, { installState: asrInstallSnapshot() })
+  const asrEnvironment = (snapshot) => inspectAsrEnvironment(asrDir, { installState: asrInstallSnapshot(snapshot) })
 
   /** 找 uv：系统里的 → 插件家里下好的 → 自己下一份（给"两样都没有"的人）；主/转写两套安装共用 */
   const resolveUv = async () => {
@@ -7183,7 +7654,7 @@ export function apply(ctx, config) {
           if (existsSync(venvRoot)) {
             const destination = `${venvRoot}.backup-${randomUUID()}`
             appendInstall(`需要升级 Python（${before.pythonVersion || '版本无法确认'} → 3.11–3.13）；先保留旧环境：${destination}\n`)
-            if (mcp) { mcp.stop(); mcp = null; mcpKey = '' }
+            mcpManager.stop()
             renameSync(venvRoot, destination)
             backup = destination
           }
@@ -7310,11 +7781,11 @@ export function apply(ctx, config) {
 
   const windowHoldReason = (state, now = Date.now()) => Number.isFinite(Number(state?.bgWindowHold)) && Number(state?.bgWindowHold) > now
     ? ['rest', 'manual'].includes(state?.bgWindowHoldReason) ? state.bgWindowHoldReason : 'unknown' : ''
-  const recoverySnapshot = ({ feiyu, schedule, state }) => {
+  const recoverySnapshot = ({ feiyu, schedule, state, tokenRounds }) => {
     let videoRows = []
     try { videoRows = videoStudio.list() } catch { videoRows = [] }
     let lastBackground = null
-    try { lastBackground = tokenLedgerSnapshot(stateDir, { limit: 40 }).entries.find((row) => row?.kind === 'background' && row?.endedAt) || null } catch { lastBackground = null }
+    try { lastBackground = (tokenRounds || statusTokenSnapshot().value).entries.find((row) => row?.kind === 'background' && row?.endedAt) || null } catch { lastBackground = null }
     return buildRecoverySnapshot({ now: Date.now(), feiyu, background: backgroundRun, backgroundAlive: Boolean(dutyChild), lastBackground, schedule,
       scheduleEnabled: Boolean(cfg.scheduleEnabled), window: { start: String(cfg.backgroundWindowStart || ''), end: String(cfg.backgroundWindowEnd || ''), active: Boolean(String(cfg.backgroundWindowStart || '') && String(cfg.backgroundWindowEnd || '') && backgroundWindowActive(cfg.backgroundWindowStart, cfg.backgroundWindowEnd)), holdUntil: Number(state?.bgWindowHold) || 0, holdReason: windowHoldReason(state) },
       videoSessions: videoRows, lastRunAt: state?.lastRunAt || null })
@@ -7329,25 +7800,17 @@ export function apply(ctx, config) {
    *       goal 阶段与轮数、报告文件 mtime（挑中数从报告里数出来）、登录/环境、安装日志大小、
    *       学习待审数、镜像上次同步、模型清单长度、soul 文件 mtime。漏一项就是界面卡死旧值。 */
   const statusSnapshot = () => {
-    const state = readJson(dutyStateFile, {})
+    const { value: state, revision: stateRevision } = dutyStateSnapshot()
     const mirrorDir = resolveMirrorDir(stateDir, cfg.mirrorDir)
-    return { state, mirrorDir, mirrorManifest: mirrorDir ? readMirrorManifest(mirrorDir) : null }
+    return { state, stateRevision, mirrorDir, mirrorManifest: mirrorDir ? readMirrorManifest(mirrorDir) : null }
   }
   const statusRev = (snapshot = statusSnapshot()) => {
     const bits = []
     try { bits.push(JSON.stringify(cfg)) } catch { bits.push('cfg!') }
     try {
-      const st = snapshot.state
-      bits.push(Number(st.tokensTotal) || 0, Number(st.tokensToday) || 0,
-        st.day === dayKey() ? Number(st.count) || 0 : 0, st.day === dayKey() ? Number(st.picked) || 0 : 0,
-        JSON.stringify(st.schedule || {}), JSON.stringify(st.learnReview || {}).length,
-        JSON.stringify(st.pace || {}).length, JSON.stringify(st.seenVideos || {}).length,
-        JSON.stringify(st.repliedComments || {}).length, Number(st.lastRunAt) || 0)
-      bits.push(JSON.stringify(st.tokenDays || {}), Number(st.activeDays) || 0)
-      bits.push(JSON.stringify(st.asrInstall || {}))
-      bits.push(JSON.stringify((Array.isArray(st.sendReview) ? st.sendReview : []).map(row => [row?.id, row?.state, row?.hash, row?.updatedAt])))
-      bits.push(Number(st.bgWindowHold) || 0, windowHoldReason(st), Number(st.petEvent && st.petEvent.at) || 0)
-      bits.push(String(st.tasteAt || ''), JSON.stringify(st.taste || {}))
+      // A file version covers all fields, including same-length edits. Do not
+      // serialize the full permanent reply/learning history on every idle poll.
+      bits.push(snapshot.stateRevision)
       /* ⏱️ 时钟派生字段的通解（2026-10-28 审查补漏）：bgWindow.active / schedule 的
        *    due·nextRunAt / pace 倒计时 / attention 额度阈值都随墙钟走而账面不变 ——
        *    分钟桶让 rev 每分钟翻一次，UI 的倒计时不再冻结。 */
@@ -7377,8 +7840,8 @@ export function apply(ctx, config) {
       try { const s = statSync(file); bits.push(s.size, s.mtimeMs) } catch { bits.push(0) }
     }
     try { const s = statSync(join(stateDir, 'pv-sessions.json')); bits.push(s.size, s.mtimeMs) } catch { bits.push(0) }
-    try { const p = pv.status(); bits.push(String(p.id || ''), String(p.stage || ''), p.running ? 1 : 0, String(p.error || '').length) } catch { bits.push('pv!') }
-    try { bits.push(learnStats(asBook(snapshot.state.learn)).pending) } catch { bits.push('learn!') }
+    try { const p = pv.status({ details: false }); bits.push(String(p.id || ''), String(p.stage || ''), p.running ? 1 : 0, String(p.error || '').length) } catch { bits.push('pv!') }
+    try { bits.push(fileRevision(statusTokenFile)) } catch { bits.push('tokens!') }
     try { bits.push(String(snapshot.mirrorManifest?.at || '')) } catch { bits.push('mirror!') }
     bits.push(modelCatalog.length, myVersion(), installing ? 1 : 0, installingAsr ? 1 : 0)
     bits.push(JSON.stringify(roleTools.snapshot()))
@@ -7396,8 +7859,12 @@ export function apply(ctx, config) {
     let feiyuNow
     try { feiyuNow = feiyuAgentNow ? feiyuStatus(feiyuAgentNow) : { ok: true, active: false, model: currentModel() } }
     catch { feiyuNow = { ok: true, active: false, model: '' } }
-    const scheduleNow = scheduleSnapshot()
-    const asrNow = asrEnvironment()
+    const scheduleNow = scheduleSnapshot(new Date(), st)
+    const asrNow = asrEnvironment(st)
+    const environmentNow = mainEnvironment()
+    const reviewNow = reviewSnapshot(false, st)
+    let tokenRounds
+    try { tokenRounds = statusTokenSnapshot().value } catch { tokenRounds = { ok: false, entries: [], sums: { tasks: 0, input: 0, output: 0, total: 0, unknown: 0 } } }
     return {
       ok: true,
       home: stateDir,
@@ -7405,12 +7872,12 @@ export function apply(ctx, config) {
       windows: WINDOWS,
       today,
       ranToday: st.day === today ? Number(st.count || 0) : 0,   // 今天跑了几轮
-      pickedToday: countPickedToday(),                          // 今天挑到几条（从报告里数）
+      pickedToday: countPickedToday(new Date(), st),             // 今天挑到几条（从报告里数）
       lastRunAt: st.lastRunAt || null,
       lastWhy: st.lastWhy || null,
       loggedIn: hasCredential(),
-      venvReady: venvReadyNow(),
-      environment: mainEnvironment(),
+      venvReady: environmentNow.ready,
+      environment: environmentNow,
       version: myVersion(),
       toolScope: roleTools.snapshot(),
       // 2026-10-18：这几项"本地存了、但没能同步到 DSH 原生设置" ⇒ 设置页要告诉用户
@@ -7419,7 +7886,7 @@ export function apply(ctx, config) {
       // ⭐ 2026-10-19：把"这一轮会用哪个 dsh"显示出来 —— 桌面版排查全靠它（空字符串 = 没找到）
       dshCli: dshCliCached(),
       // ⭐ 判"上次安装失败"只要知道日志非空 —— statSync 就够，别整份读进内存（2026-10-26）
-      installFailed: !installing && !venvReadyNow() && (() => { try { return statSync(installLogFile).size > 0 } catch { return false } })(),
+      installFailed: !installing && !environmentNow.ready && (() => { try { return statSync(installLogFile).size > 0 } catch { return false } })(),
       installing,
       // ── 本地转写那一套的状态（设置页要显示进度）──
       asrReady: asrNow.ready,
@@ -7451,11 +7918,11 @@ export function apply(ctx, config) {
       attention: (() => {
         const reasons = []
         try {
-          if (!venvReadyNow()) reasons.push('主依赖还没装好 —— 「账号与环境」页点「装主依赖」')
-          const previews = reviewSnapshot(false)
+          if (!environmentNow.ready) reasons.push('主依赖还没装好 —— 「账号与环境」页点「装主依赖」')
+          const previews = reviewNow
           if (previews.unknown > 0) reasons.push(`有 ${previews.unknown} 条发送结果需要核对 —— 「互动与投递」查看，别直接重发`)
           else if (previews.pending > 0) reasons.push(`有 ${previews.pending} 条内容等你预览 —— 「互动与投递」逐条批准或拒绝`)
-          const pending = Number(learnStats(learnLedger()).pending) || 0
+          const pending = Number(learnStats(learnLedger(st)).pending) || 0
           if (pending >= 5) reasons.push(`学习队列积了 ${pending} 条待审 —— 顺手去「学习与记忆」翻一翻`)
           const book = st.pace
           const until = book && book.quota ? Math.max(0, ...Object.values(book.quota).map(Number)) : 0
@@ -7464,10 +7931,10 @@ export function apply(ctx, config) {
         return { level: reasons.length ? 'soft' : 'none', reasons }
       })(),
       schedule: scheduleNow,
-      learnReview: learningReviewStatus(),
-      sendReview: (() => { try { return reviewSnapshot(false) } catch (error) { return { ok: false, enabled: Boolean(cfg.sendReview), error: String(error?.message ?? error), pending: null } } })(),
+      learnReview: learningReviewStatus(st),
+      sendReview: reviewNow,
       retrospective: sevenDayRetrospective(st),
-      recovery: recoverySnapshot({ feiyu: feiyuNow, schedule: scheduleNow, state: st }),
+      recovery: recoverySnapshot({ feiyu: feiyuNow, schedule: scheduleNow, state: st, tokenRounds }),
       petShow: Boolean(cfg.petShow),
       // ── 🐟 鲸鱼摸鱼模式（设置页要显示"现在是不是在刷"）──
       // ⭐ 用 findFeiyuAgent() 而不是裸 `feiyuAgent`：进程重启后这个变量是 null，
@@ -7500,14 +7967,11 @@ export function apply(ctx, config) {
        *    而这个字段以前**从来没进过 /status 载荷** ⇒ 那张卡永远显示「已累计 0」—— 顺手修掉）+
        *    每轮任务的明细账（token-ledger.json 的最新 40 条，新任务在前）。 */
       tokensTotal: Number(st.tokensTotal) || 0,
-      tokensToday: st.day === today ? Number(st.tokensToday) || 0 : 0,
+      tokensToday: Number(st.tokenDays?.[today]) || (st.day === today ? Number(st.tokensToday) || 0 : 0),
       tokenDays: (st.tokenDays && typeof st.tokenDays === 'object') ? st.tokenDays : {},
       totalTokenBudget: Number(cfg.totalTokenBudget) || 0,
       activeDays: Math.max(0, Number(st.activeDays) || 0),
-      tokenRounds: (() => {
-        try { return tokenLedgerSnapshot(stateDir, { limit: 40 }) }
-        catch { return { ok: false, entries: [], sums: { tasks: 0, input: 0, output: 0, total: 0, unknown: 0 } } }
-      })(),
+      tokenRounds,
       // ⭐ 活动流水（「它刚才干了什么」）—— 前端 5 秒轮询这个就能看见实时动作
       activity: actRing.slice(-60),
       /* 🎓 自主学习概览（m12873-2）—— 设置页要能一眼看出「它学到了啥、几条等着审」。
@@ -7584,6 +8048,95 @@ export function apply(ctx, config) {
     }
   }
 
+  const serviceConfig = () => { refreshCfg(); return { ...cfg, personaPrompt: characterPrompt(cfg) } }
+  const serviceLlm = () => { try { return ctx.get('llm') } catch { return null } }
+  contentModel = createContentModel({ stateDir, getLlm: serviceLlm,
+    getRoute: task => { refreshCfg(); return task.startsWith('learning-')
+      ? cfg.learnReviewModelId || configuredBackgroundModel()
+      : configuredBackgroundModel() },
+    beforeRequest: ({ route }) => {
+      const gate = runtimeGate(readJson(dutyStateFile, {}), route, 'content')
+      if (!gate.allowed) throw Object.assign(new Error(gate.lastError || '模型正在等待恢复'), gate.errorDetail || { code: 'TIMEOUT' })
+    },
+    onError: (error, { route }) => bumpState(st => {
+      const key = 'content-' + createHash('sha256').update(route).digest('hex').slice(0, 12)
+      return { backgroundRecovery: { ...st.backgroundRecovery, [key]: recordRuntimeFailure(st.backgroundRecovery?.[key], runtimeConfigurationKey(cfg, route), error) } }
+    }),
+    onSuccess: ({ route }) => bumpState(st => {
+      const key = 'content-' + createHash('sha256').update(route).digest('hex').slice(0, 12)
+      const records = { ...st.backgroundRecovery }; delete records[key]
+      return { backgroundRecovery: records }
+    }),
+    canRun: () => !runtimeDisposed && autonomyLease.owns(autonomyJob)
+      && (!Number(cfg.totalTokenBudget) || Number(readJson(dutyStateFile, {}).tokensTotal || 0) < Number(cfg.totalTokenBudget)),
+    onUsage: usage => bumpState(st => ({ tokensTotal: (Number(st.tokensTotal) || 0) + usage.total,
+      tokensToday: (Number(st.tokenDays?.[dayKey()]) || 0) + usage.total, tokenDays: bumpTokenDays(st.tokenDays, usage.total) })),
+  })
+  journalService = createDailyJournalService({ stateDir, complete: contentModel.complete, getConfig: serviceConfig,
+    onEvent: event => { if (event.type === 'journal-written') act('note', `${event.day} 的阅读手记已保存`, { journalDay: event.day }) } })
+  learningPipeline = createLearningPipeline({ stateDir, complete: contentModel.complete, getConfig: serviceConfig,
+    onEvent: event => { if (event.type === 'learning-reviewed') act('note', `学习审核：通过 ${event.approved} 条，拒绝 ${event.rejected} 条`) } })
+  stickerReviewQueue = createStickerReviewQueue({ stateDir, getConfig: serviceConfig, judge: reviewStickerImage,
+    onEvent: (_kind, result) => { if (result.accepted) act('note', `表情「${result.name}」补审完成`) } })
+  const autonomyScope = { id: `autonomy-${process.pid}-${randomUUID()}` }
+  const invokeSocialTool = async (name, args, signal) => {
+    signal?.throwIfAborted(); refreshCfg()
+    if (!backgroundToolNames(cfg).includes(name)) return { ok: false, code: 'BACKGROUND_TOOL_DISABLED', blocked: true }
+    const spec = backgroundToolRegistry.get(name)
+    if (!spec) throw new Error('找不到自动回复所需工具：' + name)
+    const submitGuard = () => {
+      refreshCfg()
+      if (!autonomyLease.owns(autonomyJob)) throw Object.assign(new Error('自动回复执行权已转移'), { code: 'AUTONOMY_LEASE_LOST' })
+      if (runtimeDisposed || cfg.inboxAutoReply === false || Number(readJson(dutyStateFile, {}).bgWindowHold) > Date.now()) {
+        throw Object.assign(new Error('自动回复已暂停，未提交内容'), { code: 'SEND_PERMISSION_REVOKED' })
+      }
+    }
+    submitGuard()
+    const execution = { signal, browseScope: autonomyScope, submitGuard }
+    backgroundExecutions.add(execution)
+    try { return await spec.execute(validateToolArguments(toolInputSchema(spec.parameters), args), execution) }
+    finally { backgroundExecutions.delete(execution) }
+  }
+  socialWorker = createSocialWorker({ stateDir, inbox: inboxStore, getConfig: serviceConfig, invoke: invokeSocialTool,
+    complete: contentModel.complete, getPersona: () => characterPrompt(cfg),
+    isPaused: () => runtimeDisposed || Number(readJson(dutyStateFile, {}).bgWindowHold) > Date.now(),
+    getMemory: item => [learnInject(learnLedger(), { mode: 'dafeiyu', budget: 1000, query: item.content, context: item.title, requireTopic: true }).text,
+      relationships.recall({ channel: item.target.kind, uid: item.target.uid })].filter(Boolean).join('\n'),
+  })
+  const autonomySnapshot = () => ({ ok: true, inbox: inboxStore.summary(), social: socialWorker.snapshot(),
+    learning: learningPipeline.snapshot(), journal: journalService.snapshot(), stickerReview: stickerReviewQueue.snapshot() })
+  tool({ name: 'bili_journal', description: '查看今日真实阅读手记，或补一句对已读视频的感想。插件负责每天生成Markdown，不需要文件或命令工具。',
+    parameters: { action: { type: 'string', enum: ['status', 'reflect'] }, bvid: { type: 'string' }, text: { type: 'string' } },
+    async execute(args) { return args.action === 'reflect' ? journalService.submitReflection({ bvid: args.bvid, text: args.text }) : { ok: true, ...journalService.snapshot() } } })
+  tool({ name: 'bili_inbox', description: '查看跨轮保存的待回复消息；限速、停止或重启不会删除。各通道的发送仍走原回复工具。',
+    parameters: { num: { type: 'number' } }, async execute(args) { return { ok: true, ...inboxStore.list({ states: ['ready', 'needs_context', 'retry_wait', 'needs_attention'], limit: args.num || 30 }), summary: inboxStore.summary() } } })
+
+  const autonomyLease = createRuntimeLease(join(stateDir, 'autonomy-worker.json'))
+  const autonomyJob = `autonomy-${process.pid}-${randomUUID()}`
+  const autonomyTick = () => {
+    try {
+      if (runtimeDisposed || process.env.BILI_DUTY_ROLE === 'background') return
+      if (!autonomyLease.acquire(autonomyJob)) { socialWorker.cancelCurrent?.(); contentModel.cancelActive(); return }
+      autonomyLease.renew(autonomyJob)
+      void journalService.tick().catch(error => log('日记整理失败：' + String(error?.message || error)))
+      if (typeof serviceLlm()?.prepareCall !== 'function') return
+      void learningPipeline.tick().catch(error => log('学习整理失败：' + String(error?.message || error)))
+      void stickerReviewQueue.tick().catch(error => log('表情补审失败：' + String(error?.message || error)))
+      if (hasCredential() && configuredBackgroundModel().includes('/')) void socialWorker.tick().catch(error => log('收件处理失败：' + String(error?.message || error)))
+    } catch (error) { log('独立任务调度暂不可用：' + String(error?.message || error)) }
+  }
+  ctx.effect(() => {
+    const timer = setInterval(autonomyTick, 15_000), first = setTimeout(autonomyTick, 7500)
+    timer.unref?.(); first.unref?.()
+    return () => {
+      clearInterval(timer); clearTimeout(first)
+      for (const cleanup of [() => autonomyLease.release(autonomyJob), () => socialWorker.dispose(), () => learningPipeline.dispose(),
+        () => journalService.dispose(), () => stickerReviewQueue.dispose(), () => contentModel.dispose()]) {
+        try { cleanup() } catch { /* one broken store must not prevent stopping other services */ }
+      }
+    }
+  }, 'bili-duty: 独立收件、学习、日记与表情审核')
+
   const handle = async (req, res, url) => {
     /* ⭐ 来源闸（2026-10-26）：写接口能改 persona（进系统提示词）、pythonPath（会被 spawn）、
      *    还能换登录凭证 —— 浏览器里任意网页都能对 127.0.0.1 发简单 POST（无预检的 CSRF）。
@@ -7603,6 +8156,31 @@ export function apply(ctx, config) {
     } catch { /* 判不了就按老样子继续 */ }
     refreshCfg()
     const path = url.pathname
+    if (req.method === 'GET' && path === '/api/bili-duty/autonomy') return sendJson(res, 200, autonomySnapshot())
+    if (req.method === 'GET' && path === '/api/bili-duty/inbox') return sendJson(res, 200, { ok: true,
+      ...inboxStore.list({ limit: Number(url.searchParams.get('limit')) || 30, cursor: url.searchParams.get('cursor') || '', states: ['needs_context', 'ready', 'retry_wait', 'sending', 'needs_attention'] }) })
+    if (req.method === 'GET' && path === '/api/bili-duty/journal') {
+      const day = String(url.searchParams.get('day') || shanghaiDay())
+      if (!validJournalDay(day)) return sendJson(res, 400, { ok: false, error: '日期必须是 YYYY-MM-DD' })
+      const snapshot = journalService.snapshot(day)
+      return sendJson(res, 200, { ok: true, ...snapshot, text: snapshot.exists ? readFileSync(snapshot.path, 'utf8') : '' })
+    }
+    if (req.method === 'POST' && path === '/api/bili-duty/journal/generate') {
+      const body = await readBody(req), day = String(body.day || shanghaiDay())
+      if (!validJournalDay(day)) return sendJson(res, 400, { ok: false, error: '日期必须是 YYYY-MM-DD' })
+      if (!autonomyLease.acquire(autonomyJob)) return sendJson(res, 409, { ok: false, error: '另一个实例正在处理后台任务' })
+      await resetRouteRecovery(configuredBackgroundModel())
+      return sendJson(res, 200, await journalService.tick({ day, force: true }))
+    }
+    if (req.method === 'POST' && path === '/api/bili-duty/autonomy/tick') {
+      const body = await readBody(req)
+      const worker = body.task === 'inbox' ? socialWorker : body.task === 'learning' ? learningPipeline : body.task === 'stickers' ? stickerReviewQueue : null
+      if (!worker) return sendJson(res, 400, { ok: false, error: '未知后台任务' })
+      if (!autonomyLease.acquire(autonomyJob)) return sendJson(res, 409, { ok: false, error: '另一个实例正在处理后台任务' })
+      await resetRouteRecovery(body.task === 'learning' ? cfg.learnReviewModelId || configuredBackgroundModel()
+        : body.task === 'stickers' ? cfg.stickerVisionModelId || configuredBackgroundModel() : configuredBackgroundModel())
+      return sendJson(res, 200, await worker.tick({ force: true }))
+    }
     if (req.method === 'GET' && path === '/api/bili-duty/status') {
       // One state/manifest snapshot feeds both the compact revision and the full payload.
       const wantRev = url.searchParams.get('rev')
@@ -7662,6 +8240,7 @@ export function apply(ctx, config) {
       // The UI accepts public image URLs; library copying remains the private tool's existing capability.
       const result = await collectSticker(stateDir, { name: body?.name, url: body?.url,
         description: body?.description, tags: body?.tags, bvid: body?.bvid, rpid: body?.rpid, capacity: cfg.stickerCapacity,
+        review: image => reviewStickerImage({ ...image, candidate: { ...body, ...image.candidate } }),
         get stickerReview() { refreshCfg(); return cfg.stickerReview } })
       if (!result.ok) return sendJson(res, 200, result)
       return sendJson(res, 200, { ok: true, name: result.name, bytes: result.bytes, sourceUrl: result.sourceUrl, status: result.status,
@@ -7672,9 +8251,10 @@ export function apply(ctx, config) {
       let body
       try { body = await readBody(req, { maxBytes: 7 * 1024 * 1024, strict: true }) }
       catch (error) { return sendJson(res, error.status || 400, { ok: false, code: error.code || 'INVALID_JSON', error: error.message }) }
-      const result = uploadSticker(stateDir, body && typeof body === 'object' && !Array.isArray(body) ? {
+      const result = await uploadSticker(stateDir, body && typeof body === 'object' && !Array.isArray(body) ? {
         name: body.name, filename: body.filename, dataBase64: body.dataBase64,
         description: body.description, tags: body.tags, capacity: cfg.stickerCapacity,
+        review: image => reviewStickerImage({ ...image, candidate: { ...body, ...image.candidate } }),
         get stickerReview() { refreshCfg(); return cfg.stickerReview },
       } : null)
       if (!result.ok) {
@@ -7706,31 +8286,34 @@ export function apply(ctx, config) {
       return sendJson(res, 200, forgetSticker(stateDir, body?.name))
     }
 
-    // ⭐ 单开一个端点：只有流水，报文小、可以更勤地刷（前端用 2.5 秒）
+    if (req.method === 'GET' && path === '/api/bili-duty/video-history') {
+      const date = String(url.searchParams.get('date') || dayKey())
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return sendJson(res, 400, { ok: false, error: 'date 必须是 YYYY-MM-DD' })
+      try {
+        const events = readRecordEvents(stateDir, { date, type: 'activity', limit: 5000, maxBytes: 4 * 1024 * 1024 })
+        const projection = projectVideoHistory(events, { date })
+        const journalFile = join(stateDir, 'out', `${date}.md`)
+        const journalText = existsSync(journalFile) ? readFileSync(journalFile, 'utf8') : ''
+        return sendJson(res, 200, { ok: true, date, items: projection.items, journal: journalText,
+          journalPath: journalFile, count: projection.items.length })
+      } catch (error) { return sendJson(res, 200, { ok: false, error: String(error?.message || error) }) }
+    }
+
     if (req.method === 'GET' && path === '/api/bili-duty/activity') {
-      // ⚠️ 每次先同步文件：老的 headless 路径是**另一个进程**在写，不 sync 就永远看不见它那些动作
       actSync()
       rotateActIfBig()
       const sinceUid = String(url.searchParams.get('sinceUid') || '')
       let rows = actRing
       if (sinceUid) {
-        // since 用 uid 而不是 seq —— seq 只在各自进程里单调，跨进程会撞车
-        const at = actRing.findIndex((r) => r.uid === sinceUid)
+        const at = actRing.findIndex((row) => row.uid === sinceUid)
         rows = at >= 0 ? actRing.slice(at + 1) : actRing.slice(-80)
       }
       rows = rows.slice(-120)
-      return sendJson(res, 200, {
-        ok: true,
-        rows,
-        last: rows.length ? rows[rows.length - 1].uid : sinceUid,
-        // 老前端只认 seq，也给一份免得它空转
-        lastSeq: actRing.length ? Number(actRing[actRing.length - 1].seq) || 0 : 0,
-        // ⭐ 它此刻在不在动 —— 光靠流水会露一个洞：模型读字幕、想观点的几十秒里不调工具，
-        //    界面上一动不动，看起来像卡死了。这里把「正在想」这个状态单独报出去。
-        live: liveNow(),
-      })
+      return sendJson(res, 200, { ok: true, rows, last: rows.length ? rows[rows.length - 1].uid : sinceUid,
+        lastSeq: actRing.length ? Number(actRing[actRing.length - 1].seq) || 0 : 0, live: liveNow() })
     }
 
+    // ⭐ 单开一个端点：只有流水，报文小、可以更勤地刷（前端用 2.5 秒）
     if (req.method === 'POST' && path === '/api/bili-duty/activity') {
       // 前端「清屏」用；也给模型留一个写备注的口（"这轮我觉得没啥可挑的"）
       const body = await readBody(req)
@@ -7973,7 +8556,8 @@ export function apply(ctx, config) {
        *    只是一次动作 ⇒ 在这里单独处理，别混进 clampPatch/persistCfg 那套。 */
       if (body?.resetTokensTotal) {
         try {
-          await bumpState({ tokensTotal: 0, tokensToday: 0 })
+          await bumpState(st => ({ tokensTotal: 0, tokensToday: 0,
+            tokenDays: { ...st.tokenDays, [dayKey()]: 0 } }))
           try { clearTokenLedger(stateDir) } catch (e) { log(`明细账没清掉（不影响总账）：${e?.message ?? e}`) }
           // Rebase at the current projection, not zero. Reopen only running
           // segments so clearing the ledger cannot recharge old usage or leave
@@ -7988,10 +8572,12 @@ export function apply(ctx, config) {
             live.segmentEnded = !running; live.ledgerId = ''
             if (running) {
               const entry = tokenTaskStart(stateDir, { kind: 'session', label: tokenTaskLabel('session'),
+                sessionId: agent.id, goalId: live.goalId, baseline: now,
                 why: 'reset', model: currentModel(agent), budget: Number(live.tokenBudget) || 0,
                 maxRounds: Number(goal.maxGoalRounds) || 0, tokensUnknown: !now })
               live.ledgerId = entry?.id || ''
             }
+            if (agent) writeFeiyuUsageCheckpoint(agent, live, 'reset')
           }
           for (const [id, record] of manualBrowsing) {
             if (!record.pending) { manualBrowsing.delete(id); continue }
@@ -8066,6 +8652,7 @@ export function apply(ctx, config) {
     }
 
     if (req.method === 'POST' && path === '/api/bili-duty/run') {
+      await warmLearningSummary(cfg.backgroundModelId || cfg.modelId)
       return sendJson(res, 200, { ok: true, ...runDuty('manual') })
     }
 
@@ -8095,7 +8682,10 @@ export function apply(ctx, config) {
       if (action === 'stop' || action === 'pause') return sendJson(res, 200, feiyuStop(a, 'settings'))
       if (action === 'resume') return sendJson(res, 200, feiyuResume(a))
       if (action === 'clear') return sendJson(res, 200, feiyuClear(a))
-      if (action === 'start') return sendJson(res, 200, feiyuStart(a))
+      if (action === 'start') {
+        const learning = learningForStart(cfg.sessionModelId || cfg.modelId || currentModel(a))
+        return sendJson(res, 200, feiyuStart(a, learning?.ok ? { learningSummary: learning.summary, learningSummaryKey: learning.key } : {}))
+      }
       return sendJson(res, 200, feiyuStatus(a))
     }
 
@@ -8152,7 +8742,8 @@ export function apply(ctx, config) {
           let agent = null
           try { agent = ctx.get('agents')?.get?.(sessionId) ?? null } catch { agent = null }
           if (!agent) return sendJson(res, 200, { ok: false, error: '找不到这个会话', hint: '它可能刚被关掉了，重新从桌宠开一个' })
-          const r = feiyuStart(agent, run)
+          const learning = learningForStart(run.model || cfg.sessionModelId || cfg.modelId || currentModel(agent))
+          const r = feiyuStart(agent, { ...run, ...(learning?.ok ? { learningSummary: learning.summary, learningSummaryKey: learning.key } : {}) })
           if (!r?.ok) {
             petLog('error', { error: String(r?.error || r?.hint || '开刷失败') })
             return sendJson(res, 200, { ok: false, ...r })
@@ -8169,6 +8760,7 @@ export function apply(ctx, config) {
         let windowEndAt = 0
         const ws = String(cfg.backgroundWindowStart || '').trim(), we = String(cfg.backgroundWindowEnd || '').trim()
         if (ws && we && backgroundWindowActive(ws, we)) windowEndAt = backgroundWindowEndAt(ws, we)
+        await warmLearningSummary(run.model || cfg.backgroundModelId || cfg.modelId)
         const r = runDuty('pet', { ...run, ...(windowEndAt ? { windowEndAt } : {}) })
         if (r?.started) clearHoldAfterStart()
         if (windowEndAt) petLog('window-start', { start: ws, end: we, endAt: windowEndAt, manual: true })
@@ -8512,7 +9104,7 @@ export function apply(ctx, config) {
     mirrorDisposed = true
     if (mirrorImmediate) clearImmediate(mirrorImmediate)
     if (mirrorDelay) clearTimeout(mirrorDelay)
-    try { mcp?.stop() } catch { /* 收摊 */ }
+    try { mcpManager.dispose() } catch { /* 收摊 */ }
     // ⭐ headless 那一轮也一起带走：进程被 dispose 时留着一个烧 token 的子进程没有意义
     try { if (dutyTimer) clearTimeout(dutyTimer) } catch { /* 无所谓 */ }
     // 审计 P2-5：接力定时器同样收掉（原来它不在清理清单里，2.5s 窗口内卸载会 spawn 无主 headless）
@@ -8556,7 +9148,7 @@ export function apply(ctx, config) {
       try {
         refreshCfg()
         if (!cfg.pvAuto) return
-        if (pv.status().running) return                     // 已经在做，别叠
+        if (pv.status({ details: false }).running) return   // 已经在做，别叠
         const [hh, mm] = String(cfg.pvAt || '10:30').split(':').map((x) => Number(x) || 0)
         const now = new Date()
         const due = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hh, mm, 0, 0)

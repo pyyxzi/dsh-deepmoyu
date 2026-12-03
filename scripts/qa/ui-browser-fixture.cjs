@@ -128,6 +128,11 @@ window.fetch=async(url,init)=>{const u=new URL(String(url),'http://fixture.local
    body={ok:true,items,counts,revision:journal.revision,finds:items.flatMap(item=>(item.notes||[]).map(note=>({...note,id:DATA.curiosityFindIds[JSON.stringify([item.id,note.bvid,note.text,note.seconds])],topicId:item.id,question:item.question,status:item.status})))};
  }
  else if(key==='GET /feiyu')body=DATA.status.feiyu||{};
+ else if(key==='GET /autonomy')body={ok:true,inbox:{pending:0,attention:0,counts:{sent:0}},learning:{queued:0,completed:0,stalled:0},stickerReview:{pending:0,running:false},...DATA.fixtures.autonomy};
+ else if(key==='GET /inbox'){const all=DATA.fixtures.inbox?.items||[],start=Number(u.searchParams.get('cursor'))||0,limit=Number(u.searchParams.get('limit'))||30;body={ok:true,items:all.slice(start,start+limit),total:all.length,next_cursor:start+limit<all.length?String(start+limit):null};}
+ else if(key==='POST /autonomy/tick')body={ok:true,task:requestBody.task};
+ else if(key==='GET /journal')body={ok:true,day:u.searchParams.get('day'),evidenceCount:0,reflectionCount:0,finalizedRevision:-1,text:'',...DATA.fixtures.journal};
+ else if(key==='POST /journal/generate')body={ok:true,written:true,day:requestBody.day};
  else if(key==='GET /activity')body=DATA.fixtures.activity||{ok:true,rows:[]};
  else if(key==='POST /activity'&&requestBody.clear===true){DATA.fixtures.activity={ok:true,rows:[],last:'',live:{active:false,thinking:false}};body={ok:true,cleared:true};}
  else if(key==='GET /pet/log')body=DATA.fixtures.logs||{ok:true,entries:[]};

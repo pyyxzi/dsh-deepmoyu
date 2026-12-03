@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { AUTOMATION_DEFAULTS, clampAutomationSettings, dailyScheduleStatus, markDailyStarted, releaseDailyStart } from '../lib/automation.mjs'
+import { AUTOMATION_DEFAULTS, clampAutomationSettings, dailyScheduleStatus, markDailyStarted, releaseDailyStart, finishDailyRun, renewDailyRun } from '../lib/automation.mjs'
 import { learnAdd, learnDecide, learnInject } from '../lib/learn.mjs'
 import { learningReviewBatch, buildLearningReviewPrompt, decideLearningReview } from '../lib/learn-review.mjs'
 import { reviewMcpRequest } from '../lib/learn-review-mcp.mjs'
@@ -20,11 +20,27 @@ test('daily windows are local, half-open, cross midnight and persist consumed da
   assert.equal(dailyScheduleStatus(config, {}, local(8, 59, 9)).windowDay, '2026-01-08')
   assert.equal(dailyScheduleStatus(config, {}, local(9)).inWindow, false)
   const record = markDailyStarted({}, open.windowDay, local(18), 'one')
-  assert.equal(dailyScheduleStatus(config, JSON.parse(JSON.stringify(record)), local(8, 0, 9)).due, false)
-  assert.equal(new Date(dailyScheduleStatus(config, record, local(8, 0, 9)).nextRunAt).getTime(), local(18, 0, 9).getTime())
-  assert.equal(dailyScheduleStatus(config, record, local(18, 0, 9)).due, true)
+  assert.equal(dailyScheduleStatus(config, record, local(18)).running, true)
+  assert.equal(dailyScheduleStatus(config, record, local(18)).ran, false)
+  const completed = finishDailyRun(record, 'one', { success: true })
+  assert.equal(dailyScheduleStatus(config, JSON.parse(JSON.stringify(completed)), local(8, 0, 9)).due, false)
+  assert.equal(new Date(dailyScheduleStatus(config, completed, local(8, 0, 9)).nextRunAt).getTime(), local(18, 0, 9).getTime())
+  assert.equal(dailyScheduleStatus(config, completed, local(18, 0, 9)).due, true)
   assert.equal(releaseDailyStart(record, 'stale', 'error'), record)
   assert.equal(dailyScheduleStatus(config, releaseDailyStart(record, 'one', 'ENOENT'), local(19)).due, true)
+})
+test('daily attempts expire after a crash, renew by exact owner, and record cancellation separately from success', () => {
+  const record = markDailyStarted({}, '2026-01-08', local(18), 'old')
+  assert.equal(dailyScheduleStatus(config, record, local(18, 3)).due, true)
+  assert.equal(renewDailyRun(record, 'other', local(19).getTime()), record)
+  const renewed = renewDailyRun(record, 'old', local(20).getTime())
+  assert.equal(dailyScheduleStatus(config, renewed, local(19)).running, true)
+  const replacement = markDailyStarted(record, '2026-01-08', local(19), 'new')
+  assert.equal(finishDailyRun(replacement, 'old', { success: true }), replacement)
+  const stopped = finishDailyRun(replacement, 'new', { stopped: true })
+  assert.equal(dailyScheduleStatus(config, stopped, local(19)).ran, false)
+  assert.equal(dailyScheduleStatus(config, stopped, local(19)).stopped, true)
+  assert.equal(dailyScheduleStatus(config, stopped, local(19)).due, false)
 })
 test('all day, empty/equal clocks, ordinary window boundaries and clamps', () => {
   const allDay = { ...config, scheduleAllDay: true }

@@ -15,6 +15,34 @@ const launcher = join(home, 'offline-launch.py')
 writeFileSync(launcher, String.raw`import os, runpy, socket, sys
 home = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, home)
+
+# Test the same child's real filesystem access before importing FastMCP. Node's
+# successful mkdir and os.access(W_OK) do not prove this interpreter can write.
+stage = 'file-write'
+probe_path = os.path.join(home, 'mcp-filesystem-probe')
+probe_db = probe_path + '.sqlite3'
+try:
+    with open(probe_path, 'xb') as stream:
+        stream.write(b'isolated MCP filesystem check')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.unlink(probe_path)
+    stage = 'sqlite-write'
+    import sqlite3
+    connection = sqlite3.connect(probe_db)
+    try:
+        connection.execute('CREATE TABLE probe (value TEXT)')
+        connection.execute("INSERT INTO probe VALUES ('written')")
+        connection.commit()
+        assert connection.execute('SELECT value FROM probe').fetchone()[0] == 'written'
+    finally:
+        connection.close()
+    os.unlink(probe_db)
+except Exception as error:
+    print('REAL_MCP_FILESYSTEM_UNWRITABLE stage=' + stage + ' error=' + type(error).__name__
+          + ' errno=' + str(getattr(error, 'errno', ''))
+          + ' winerror=' + str(getattr(error, 'winerror', '')), file=sys.stderr, flush=True)
+    raise SystemExit(73)
 def forbidden(*args, **kwargs):
     raise RuntimeError('REAL_MCP_OFFLINE_GUARD_BLOCKED')
 local = {'localhost', '127.0.0.1', '::1', '::ffff:127.0.0.1'}
@@ -38,13 +66,8 @@ socket.socket.connect = guarded_connect
 socket.socket.connect_ex = guarded_connect_ex
 runpy.run_path(os.path.join(home, 'mcp_server.py'), run_name='__main__')
 `)
-/* E2：给子进程注入与 node 侧一致的临时目录（TMPDIR/TEMP/TMP 三个都指 home 所在的
- *   base —— 即 QA_OUTPUT_DIR || tmpdir()，home 正是在它下面 mkdtemp 出来的）。
- *   子进程 env 是覆盖合并（lib/mcp.mjs：{...process.env, ...env}），不显式对齐时
- *   Python 的 tempfile.gettempdir() 可能与 node 的目录解析到不同位置（TMPDIR 与
- *   TEMP/TMP 不一致、或一边没设，乃至 python 对用户 %TEMP% 无写权限时回落到 CWD），
- *   SQLite 建临时文件失败就报「unable to open database file」—— 2026-11 审计 E2
- *   真机复现过；对齐后，python 可写的 QA_OUTPUT_DIR 环境也能稳定通过。 */
+// Keep the fixture's temp paths consistent. The child preflight distinguishes
+// an actual write denial from a SQLite-only failure; neither is an MCP success.
 const client = new McpClient({ command: process.env.PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
   args: [launcher], cwd: home,
   env: { BILI_DUTY_HOME: home, BILI_MCP_TOOLS: 'bili_guard_status', PYTHONUTF8: '1',
@@ -57,12 +80,17 @@ try {
   child = client.proc
   await startup
   const result = await client.call('bili_guard_status', { limit: 1 }, { timeoutMs: 15_000 })
-  assert.equal(result.ok, true, JSON.stringify(result)
-    + '\n提示：若 stderr 出现 SQLite「unable to open database file」，多为 node 与 python 临时目录解析分裂 ——'
-    + ' 本脚本已给子进程注入一致的 TMPDIR/TEMP/TMP；仍失败时设 QA_OUTPUT_DIR 指向一个本机可写的短路径目录再试。')
+  assert.equal(result.ok, true, JSON.stringify(result))
   assert.ok(result.counts && typeof result.counts === 'object')
   assert.equal(existsSync(join(home, 'bili_credential.json')), false)
   assert.ok(!client.stderr.includes('REAL_MCP_OFFLINE_GUARD_BLOCKED'), 'Python attempted an external socket')
+} catch (error) {
+  const denied = client.stderr.match(/REAL_MCP_FILESYSTEM_UNWRITABLE[^\r\n]*/)?.[0]
+  if (denied) throw Object.assign(new Error('真实 MCP 检查未通过：Python 子进程无法写入隔离测试目录。'
+    + '\n' + denied + '\n解释器：' + client.cfg.command + '\n隔离目录：' + home
+    + '\n失败发生在导入 FastMCP 和创建运行账本之前；请检查该解释器的文件访问权限或操作系统应用保护。'
+    + ' 本检查不会改用内存数据库或跳过账本验证。'), { code: 'REAL_MCP_FILESYSTEM_UNWRITABLE', cause: error })
+  throw error
 } finally {
   clearTimeout(deadline)
   const exited = child && (child.exitCode === null && child.signalCode === null || !child.stdout?.closed || !child.stderr?.closed)

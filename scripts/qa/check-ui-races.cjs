@@ -11,7 +11,7 @@ const base = { ok: true, rev: 'r0', loggedIn: false, venvReady: true, petShow: t
   models: [], activity: [], feiyu: { active: false }, companion: { reducedMotion: true, silenced: false, notificationLevel: 'normal' } }
 const probes = [
   { name: 'status', target: 'root', code: String.raw`
-    const poll=[...F.intervals.values()].find(x=>x.ms===5000);
+    let poll=[...F.intervals.values()].find(x=>x.ms===30000);
     const old=structuredClone(F.data.status),before=F.requests.filter(r=>r.path.endsWith('/status')).length;
     const hold=F.deferReply('GET','/status'),pending=poll.callback();await F.wait(30);await poll.callback();await poll.callback();
     if(F.requests.filter(r=>r.path.endsWith('/status')).length!==before+1)throw Error('Overlapping status requests');
@@ -20,6 +20,8 @@ const probes = [
     await F.waitFor(()=>document.querySelector('[data-bd-pet-dot]'),'local hide save');
     hold.release(200,{...old,petShow:true,rev:'stale'});await pending;await F.wait(30);
     if(!document.querySelector('[data-bd-pet-dot]'))throw Error('Late HTTP reverted local save');
+    poll=[...F.intervals.values()].find(x=>x.ms===30000);
+    if(!poll)throw Error('Idle polling did not resume after hiding the pet');
     await poll.callback();await F.wait(30);
     if(!document.querySelector('[data-bd-pet-dot]'))throw Error('Next poll reverted confirmed server save');
     F.finish({ok:true,checks:3});` },

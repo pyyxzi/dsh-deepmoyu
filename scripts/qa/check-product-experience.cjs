@@ -306,7 +306,7 @@ async function main() {
     const petProbe = String.raw`
       let ran=0;const check=(yes,message)=>{if(!yes)throw Error(message);ran++};
       F.data.status={...F.data.status,rev:'pet-2',learn:{approved:3,pending:0},companion:{silenced:false,notificationLevel:'normal',reducedMotion:true}};
-      const poll=[...F.intervals.values()].find(x=>x.ms===5000);check(Boolean(poll),'Missing shared status poll');await poll.callback();
+      const poll=[...F.intervals.values()].find(x=>x.ms===30000);check(Boolean(poll),'Missing idle shared status poll');await poll.callback();
       await F.waitFor(()=>document.querySelector('[data-bd-pet-reaction]'),'Learning reaction');
       check(document.querySelector('[data-bd-pet-reaction]').textContent.includes('又懂了一点'),'Missing context reaction');
       check(document.querySelector('[data-bd-pet-fish]').hasAttribute('data-reduced-motion'),'Reduced motion not wired');

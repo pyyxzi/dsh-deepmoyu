@@ -20,7 +20,11 @@ test('status polling is single-flight and stale HTTP cannot overwrite a local sa
   assert.match(block, /seq !== requestSeq\.current/)
   assert.match(block, /externalSet\.current = \(next\) => \{ localEpoch\.current \+= 1; setSt\(next\) \}/)
   assert.ok(block.indexOf('epoch !== localEpoch.current') > block.indexOf("await jget('/status"), 'stale guard must run after the response arrives')
-  assert.match(block, /setInterval\(tick, intervalMs \|\| 5000\)/, 'existing polling cadence stays intact')
+  assert.match(block, /setInterval\(tick, pollMs\)/, 'polling follows the active/idle cadence')
+  assert.match(block, /foreground \|\| st\?\.feiyu\?\.active \|\| st\?\.bgBusy \? intervalMs \|\| 5000 : 30000/)
+  assert.match(block, /if \(!alive \|\| document\.hidden\) return/)
+  assert.match(block, /controller\?\.abort\(\)/)
+  assert.match(block, /removeEventListener\('visibilitychange', onVisibility\)/)
 })
 
 test('activity polling cannot overlap and clear invalidates an older response', () => {

@@ -37,7 +37,7 @@ test('verify route reports exact list evidence, keeps hidden results hidden and 
     const first = await request()
     assert.equal(first.status, 200); assert.equal(first.body.ok, true); assert.equal(first.body.checked[0].rpid, big)
     assert.equal(first.body.checked[0].visible, false); assert.match(first.body.text, /接口标记不可见/)
-    assert.equal(first.body.report, report); assert.match(readFileSync(report, 'utf8'), /^# fixture original report/)
+    assert.equal(first.body.report, join(home, 'verification', `${dayKey()}.md`)); assert.match(readFileSync(first.body.report, 'utf8'), /接口标记不可见/); assert.match(readFileSync(report, 'utf8'), /^# fixture original report/)
     hidden = false
     const second = await request()
     assert.equal(second.body.checked[0].visible, true); assert.match(second.body.text, /列表可见/)

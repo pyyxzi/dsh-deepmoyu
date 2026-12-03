@@ -5,6 +5,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { createVisionHost } from './helpers/vision-host.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'fish-sticker-upload-route-')), builtin = join(root, 'builtin'), home = join(root, 'bili-duty')
 mkdirSync(builtin); mkdirSync(home)
@@ -15,7 +16,9 @@ const priorBuiltin = process.env.DAFEIYU_STICKER_DIR; process.env.DAFEIYU_STICKE
 const { apply } = await import('../index.js')
 const cleanups = [], tools = new Map()
 let handler
-const ctx = { logger: { info() {} }, get: key => key === 'dshHomePath' ? (...parts) => join(root, ...parts) : undefined,
+const vision = createVisionHost()
+const ctx = { logger: { info() {} }, get: key => key === 'dshHomePath' ? (...parts) => join(root, ...parts)
+  : key === 'llm' ? vision.llm : key === 'attachments' ? vision.attachments : undefined,
   tools: { register() { throw new Error('GLOBAL_TOOL_REGISTRATION_FORBIDDEN') } }, settings: { describe: () => [] }, on() { return () => {} },
   effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
   webServer: { register(route) { handler = route.handler; return { dispose() {} } } },
@@ -32,7 +35,8 @@ async function mockRequest(path, raw, headers = {}, chunks) {
 }
 const post = (body, headers, chunks) => mockRequest('/stickers/upload', JSON.stringify(body), headers, chunks)
 
-writeFileSync(join(home, 'config.json'), JSON.stringify({ reportLevel: 'off', learnAutoReview: false, autoComment: false, autoDm: false, autoMoment: false }))
+writeFileSync(join(home, 'config.json'), JSON.stringify({ reportLevel: 'off', learnAutoReview: false, autoComment: false, autoDm: false, autoMoment: false,
+  stickerVisionModelId: 'fixture/vision', journalEnabled: false, stickerAutoReview: false, learningAutoCollect: false, inboxAutoReply: false }))
 apply(ctx, {})
 
 test.after(() => {

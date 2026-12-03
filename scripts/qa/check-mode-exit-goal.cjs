@@ -73,7 +73,7 @@ async function makeHarness(plugin, driver, { driverFirst = false } = {}) {
   const hooks = new Map()
   const live = new Map()
   const goals = new Map()
-  const sections = new Map()
+  const sections = new Map(), contexts = new Map()
   const cleanup = []
   const pauses = []
   const reads = []
@@ -127,7 +127,9 @@ async function makeHarness(plugin, driver, { driverFirst = false } = {}) {
       if (key === 'agents') return registry
       if (key === 'systemPrompt') return {
         getSectionOrder: () => 600,
+        getContextOrder: () => 600,
         section: (spec) => { sections.set(spec.name, spec); return { dispose() {} } },
+        context: (spec) => { contexts.set(spec.name, spec); return { dispose() {} } },
       }
       return undefined
     },
@@ -182,7 +184,7 @@ async function makeHarness(plugin, driver, { driverFirst = false } = {}) {
   const select = (agent, preset) => agent.session.append('agent-preset/selected', { agentPreset: preset })
   const settle = async () => { for (let i = 0; i < 3; i++) await new Promise(setImmediate) }
   const idle = async (agent) => { agent.status = 'idle'; emit('agent/status', { agent, status: 'idle' }); await settle() }
-  const prompt = (agent) => String(sections.get('bili:dafeiyu').text({ agent }) ?? '')
+  const prompt = (agent) => [sections.get('bili:dafeiyu').text({ agent }), contexts.get('bili:dafeiyu-live')?.text({ agent })].filter(Boolean).join('\n\n')
   const dispose = async () => {
     ctx.fiber.state = 5
     for (const fn of cleanup.reverse()) await fn()

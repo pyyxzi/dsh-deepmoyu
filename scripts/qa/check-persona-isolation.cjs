@@ -7,7 +7,7 @@
  *   这条一旦松掉，表现是**别的项目对话里突然冒出鱼味** —— 而且不会有任何报错，
  *   只有在用户某天开一个新项目聊天时才会被发现。等那时候才知道就太晚了。
  *
- * 怎么测：造一个假 ctx（带真的 systemPrompt.section 收集器），`apply()` 之后
+ * 怎么测：造一个假 ctx（分别收集 systemPrompt.section/context），`apply()` 之后
  *   把注册进去的 `text(context)` 拿回来，用不同形状的 agent 各调一次，数
  *   「人格设定」这四个字到底出没出现。
  *
@@ -59,7 +59,7 @@ const FAKE_PERSONA = '本鱼是一只测试用的电子鱼，只在被点名的�
   /* ── 假宿主 ──
    * 只实现 apply() 真正会碰的那几个服务；其余 get() 一律 undefined（跟 selfcheck 一致）。
    * 关键：systemPrompt.section 把注册进来的 section 收下来，供下面直接调用。 */
-  const sections = {}
+  const sections = {}, contexts = {}
   const tools = {}
   const scopedSeed = { id: 'scope-capture-only', session: { header: { agentPreset: 'dafeiyu' } },
     ctx: { tools: { register: (t) => { tools[t.name] = t; return () => { delete tools[t.name] } } } } }
@@ -72,7 +72,9 @@ const FAKE_PERSONA = '本鱼是一只测试用的电子鱼，只在被点名的�
       if (k === 'systemPrompt') {
         return {
           getSectionOrder: () => 600,
+          getContextOrder: () => 600,
           section: (s) => { sections[s.name] = s; return { dispose() {} } },
+          context: (s) => { contexts[s.name] = s; return { dispose() {} } },
         }
       }
       if (k === 'goals') return {
@@ -111,11 +113,13 @@ const FAKE_PERSONA = '本鱼是一只测试用的电子鱼，只在被点名的�
   }
 
   const sec = sections['bili:dafeiyu']
+  const live = contexts['bili:dafeiyu-live']
   ok(Boolean(sec) && typeof sec.text === 'function', '系统提示词段 bili:dafeiyu 挂上了')
+  ok(Boolean(live) && typeof live.text === 'function', '运行上下文 bili:dafeiyu-live 独立挂载')
   if (!sec) { report(); return }
 
   const runText = (context) => {
-    try { return String(sec.text(context) ?? '') } catch (e) { return `__THREW__:${e?.message ?? e}` }
+    try { return [String(sec.text(context) ?? ''), String(live?.text(context) ?? '')].filter(Boolean).join('\n\n') } catch (e) { return `__THREW__:${e?.message ?? e}` }
   }
   const callTool = async (name, args = {}, agent) => {
     const registered = tools[name]
@@ -284,12 +288,14 @@ const FAKE_PERSONA = '本鱼是一只测试用的电子鱼，只在被点名的�
     const S2 = tempHome('empty-persona')
     fs.mkdirSync(path.join(S2, 'bili-duty'), { recursive: true })
     fs.writeFileSync(path.join(S2, 'bili-duty', 'config.json'), JSON.stringify({ persona: '', _set: ['persona'] }), 'utf8')
-    const sections2 = {}
+    const sections2 = {}, contexts2 = {}
     const ctx2 = {
       ...fakeCtx,
       get: (k) => {
         if (k === 'dshHomePath') return (...seg) => path.join(S2, ...seg)
-        if (k === 'systemPrompt') return { getSectionOrder: () => 600, section: (s) => { sections2[s.name] = s; return { dispose() {} } } }
+        if (k === 'systemPrompt') return { getSectionOrder: () => 600, getContextOrder: () => 600,
+          section: (s) => { sections2[s.name] = s; return { dispose() {} } },
+          context: (s) => { contexts2[s.name] = s; return { dispose() {} } } }
         if (k === 'goals') return { get: () => ({ phase: 'active', activation: 'armed', objective: '🐟 鲸鱼摸鱼模式' }) }
         return undefined
       },
@@ -297,7 +303,8 @@ const FAKE_PERSONA = '本鱼是一只测试用的电子鱼，只在被点名的�
     // 清缓存，重新 import 一份（模块级有状态，换个 query 骗过 ESM 缓存）
     const mod2 = await import('file:///' + INDEX.replace(/\\/g, '/') + '?iso2=' + Date.now())
     mod2.apply(ctx2, {})
-    const out = String(sections2['bili:dafeiyu']?.text({ agent: { id: 'fish-3', session: { header: { agentPreset: 'dafeiyu' } } } }) ?? '')
+    const context = { agent: { id: 'fish-3', session: { header: { agentPreset: 'dafeiyu' } } } }
+    const out = [sections2['bili:dafeiyu']?.text(context), contexts2['bili:dafeiyu-live']?.text(context)].filter(Boolean).join('\n\n')
     ok(!out.includes(PERSONA_TAG), '人格留空 ⇒ 没有空的人格段（不留 "=====" 空壳）')
     ok(out.includes('鲸鱼摸鱼模式'), '人格留空 ⇒ 鲸鱼摸鱼模式段照旧在（这两段互不依赖）', clip(out))
   }

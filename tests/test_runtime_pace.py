@@ -93,20 +93,45 @@ class RuntimePace(unittest.TestCase):
         self.assertEqual(self.child("status")["reason"], "hour")
 
     def test_gui_import_uses_the_same_new_caps_for_every_channel(self):
-        expected = {"comment": 16, "reply": 30, "opusReply": 40, "dm": 30, "moment": 2}
+        expected = {"comment": 16, "reply": 30, "opusReply": 40, "dm": 30, "moment": 3}
         self.assertEqual({kind: spec["hour"] for kind, spec in PACE.items()}, expected)
         for kind, cap in expected.items():
             with self.subTest(kind=kind):
                 home = self.home / kind
                 guard = RuntimeGuard(home, clock=lambda: self.now[0], rand=lambda: 0)
-                rows = [{"k": kind, "t": (self.now[0] - 1200 + index) * 1000} for index in range(cap)]
+                rows = [{"k": kind, "t": (self.now[0] - 2000 + index) * 1000} for index in range(cap)]
                 file = home / "state.json"
                 file.write_text(json.dumps({"pace": {"recent": rows[:-1]}}), encoding="utf-8")
                 self.assertTrue(guard.pace_status(kind)["allowed"])
                 file.write_text(json.dumps({"pace": {"recent": rows}}), encoding="utf-8")
                 result = guard.pace_status(kind)
                 self.assertEqual((result["reason"], result["used"], result["cap"]), ("hour", cap, cap))
-                self.assertEqual(result["wait_ms"], 2_400_000)
+                self.assertEqual(result["wait_ms"], 1_600_000)
+
+    def test_dynamic_gap_and_hour_cap_match_the_host_and_ignore_pace_factor(self):
+        self.assertEqual(PACE["moment"], {"gap": 1800, "jitter": 300, "hour": 3})
+        for factor in (0.5, 1, 3):
+            with self.subTest(factor=factor):
+                home = self.home / str(factor)
+                home.mkdir()
+                (home / "config.json").write_text(json.dumps({"paceFactor": factor}), encoding="utf-8")
+                guard = RuntimeGuard(home, clock=lambda: self.now[0], rand=lambda: 1)
+                reservation = guard.reserve_send("moment:dynamic:fixture")
+                self.assertTrue(reservation["allowed"], reservation)
+                event = self.entries(home)[0]
+                self.assertEqual(event["kind"], "moment")
+                self.assertEqual(event["next"] - event["at"], 2100)
+                guard.commit_send(reservation)
+                self.assertEqual(guard.pace_status("moment")["wait_ms"], 2_100_000)
+
+    def test_dynamic_legacy_pace_import_uses_fixed_gap(self):
+        (self.home / "config.json").write_text(json.dumps({"paceFactor": 2}), encoding="utf-8")
+        stamp = self.now[0] * 1000
+        (self.home / "state.json").write_text(json.dumps({
+            "pace": {"recent": [{"k": "moment", "t": stamp}]},
+        }), encoding="utf-8")
+        self.assertEqual(self.guard.pace_status("moment")["wait_ms"], 1_800_000)
+        self.assertEqual(self.entries()[0]["next"] - self.entries()[0]["at"], 1800)
 
     def test_delayed_receipt_is_one_send_across_repeated_process_imports(self):
         reservation = self.send(1)

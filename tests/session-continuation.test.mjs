@@ -1,4 +1,6 @@
 import test from 'node:test'
+import { offlineMcpStarts } from './helpers/mcp-start.mjs'
+offlineMcpStarts(test)
 import assert from 'node:assert/strict'
 import { readFileSync, openSync, readSync, closeSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { createRequire, syncBuiltinESMExports } from 'node:module'

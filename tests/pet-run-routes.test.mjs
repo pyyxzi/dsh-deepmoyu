@@ -6,10 +6,13 @@ import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { apply } from '../index.js'
+import { learnAdd, learnDecide } from '../lib/learn.mjs'
 
 test('pet routes isolate defaults, enforce session budgets and safely stop background', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pet-run-test-'))
   const home = join(root, 'bili-duty'); mkdirSync(home)
+  const learned = learnAdd({}, { kind: 'voice', text: '先看评论上下文，再接对方的话', from: 'BV1234567890' })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({ learn: learnDecide(learned.ledger, learned.id, 'approve', 'fixture').ledger }))
   const dummy = join(root, 'never-executed.js'); writeFileSync(dummy, '// never executed: spawn is mocked')
   writeFileSync(join(home, 'config.json'), JSON.stringify({ dshBin: dummy, modelId: 'legacy/model', tokenBudget: 999999, maxRounds: 64, sessionModelId: 'saved/session', sessionTokenBudget: 9000, sessionMaxRounds: 16, sessionMinutes: 0, backgroundModelId: 'saved/background', backgroundTokenBudget: 7000, backgroundMinutes: 45 }))
   const workspace = { id: 'current-workspace', path: root, sessionIds: ['fish-b'] }, createRequests = []
@@ -29,7 +32,7 @@ test('pet routes isolate defaults, enforce session budgets and safely stop backg
   const agents = [a, b], goalsById = new Map(), selections = new Map(agents.map(x => [x.id, { current: { provider: 'default', model: 'model' } }]))
   const usage = new Map(agents.map(x => [x.session, 0]))
   const events = new Map(), cleanup = [], timeouts = [], children = [], spawned = []
-  let handler, seq = 0
+  let handler, seq = 0, summaryRequests = 0
   const goals = {
     get: agent => goalsById.get(agent.id),
     create(agent, { objective, maxGoalRounds }) { const goal = { id: 'g' + ++seq, objective, maxGoalRounds, roundsStarted: 1, revision: 1, phase: 'active', activation: 'armed' }; goalsById.set(agent.id, goal); return goal },
@@ -40,7 +43,8 @@ test('pet routes isolate defaults, enforce session budgets and safely stop backg
   const services = {
     dshHomePath: (...parts) => join(root, ...parts), goals,
     systemPrompt: { section(spec) { promptSections.set(spec.name, spec); return () => promptSections.delete(spec.name) } },
-    llm: { listProviders: () => ['explicit', 'saved', 'other'].map(id => ({ id })) },
+    llm: { listProviders: () => ['explicit', 'saved', 'other'].map(id => ({ id })),
+      async prepareCall() { summaryRequests++; throw new Error('Synthetic unavailable summary model') } },
     agents: { get: id => agents.find(a => a.id === id), list: () => agents },
     sessionController: { create: async request => { createRequests.push(request); workspace.sessionIds.push(a.id); return { sessionId: a.id } }, agents: { selectionFor: agent => selections.get(agent.id) } },
     workspaceRegistry: { list: () => [workspace], get: id => id === workspace.id ? workspace : undefined, resolveByPath: async path => path === root ? workspace : undefined },
@@ -80,6 +84,7 @@ test('pet routes isolate defaults, enforce session budgets and safely stop backg
     assert.ok(workspace.sessionIds.includes(a.id))
     const started = await request('/pet/start', { mode: 'session', sessionId: a.id, model: 'explicit/session', tokenBudget: 100, maxRounds: 23, durationMinutes: 1 })
     assert.equal(started.ok, true); assert.equal(started.maxRounds, 23); assert.equal(started.model, 'explicit/session')
+    assert.equal(summaryRequests, 0, 'starting a visible session must not wait for a separate learning-summary model call')
     assert.equal(started.tokenBudget, 100); assert.equal(started.durationEnforcement, 'wall-clock-pause')
     const promptSection = promptSections.get('bili:dafeiyu')
     assert.equal(promptSection.interpolate, false)
@@ -87,7 +92,8 @@ test('pet routes isolate defaults, enforce session budgets and safely stop backg
     assert.match(firstPrompt, /当前全局人格：内置大肥鱼/)
     assert.match(firstPrompt, /新开会话刷.*普通消息、工具前后接话/)
     assert.match(firstPrompt, /被逗乐就乐.*看到可爱的会偏心/)
-    assert.match(firstPrompt, /不强制每条或每轮发言/)
+    assert.match(firstPrompt, /不强制每条视频发言/)
+    assert.match(firstPrompt, /先发一句简短的普通助手消息，再调用工具/)
     assert.match(goals.get(a).objective, /【会话里的话】/)
     assert.match(goals.get(a).objective, /旧目标、旧章程要求每次挑完解释理由.*不再适用/)
     assert.match(firstPrompt, /旧目标、旧章程要求每次挑完解释理由.*不再适用/)

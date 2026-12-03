@@ -32,7 +32,7 @@ PACE = {
     "reply": {"gap": 60, "jitter": 30, "hour": 30},
     "opusReply": {"gap": 20, "jitter": 10, "hour": 40},
     "dm": {"gap": 30, "jitter": 15, "hour": 30},
-    "moment": {"gap": 600, "jitter": 300, "hour": 2},
+    "moment": {"gap": 1800, "jitter": 300, "hour": 3},
 }
 BURST_WINDOW, BURST_MAX, BURST_EXTRA = 600, 10, 180
 PACE_KEEP = 7200
@@ -286,6 +286,13 @@ class RuntimeGuard:
         return min(3, max(0.3, _finite(value, 1)))
 
     @staticmethod
+    def _pace_scale(action, factor):
+        # Keep native MCP's public-action limits identical to the host. In
+        # particular, dynamic publishing is fixed at 30–35 minutes regardless
+        # of the user's pace preset.
+        return 1 if action == "moment" else factor
+
+    @staticmethod
     def _pace_state(conn):
         row = conn.execute("SELECT value FROM guard_pace_state WHERE name='book'").fetchone()
         book = json.loads(row["value"]) if row else {}
@@ -332,7 +339,8 @@ class RuntimeGuard:
             at = _finite(stamp) / 1000
             if kind not in PACE or at <= 0:
                 return
-            free = _finite(next_stamp) / 1000 if next_stamp is not None else at + PACE[kind]["gap"] * factor
+            free = (_finite(next_stamp) / 1000 if next_stamp is not None
+                    else at + PACE[kind]["gap"] * self._pace_scale(kind, factor))
             free = max(at, free)
             if at < now - PACE_KEEP and free <= now:
                 return
@@ -400,7 +408,7 @@ class RuntimeGuard:
             if not action:
                 continue
             spec = PACE[action]
-            delay = (spec["gap"] + spec["jitter"] * min(1, max(0, _finite(self._rand())))) * factor
+            delay = (spec["gap"] + spec["jitter"] * min(1, max(0, _finite(self._rand())))) * self._pace_scale(action, factor)
             conn.execute("INSERT OR IGNORE INTO guard_pace_events(event_key,kind,at,next,status,token) "
                          "VALUES (?,?,?,?,?,?)", ("send:" + row["token"], action, row["updated"],
                          row["updated"] + delay, row["status"], row["token"]))
@@ -609,7 +617,8 @@ class RuntimeGuard:
                          "VALUES (?,?,'pending',?,?,?,?, '{}')", (key, kind, token, now, now, expires))
             if action:
                 spec = PACE[action]
-                delay = (spec["gap"] + spec["jitter"] * min(1, max(0, _finite(self._rand())))) * self._pace_factor()
+                delay = ((spec["gap"] + spec["jitter"] * min(1, max(0, _finite(self._rand()))))
+                         * self._pace_scale(action, self._pace_factor()))
                 conn.execute("INSERT INTO guard_pace_events(event_key,kind,at,next,status,token) "
                              "VALUES (?,?,?,?,'pending',?)", ("send:" + token, action, now, now + delay, token))
             return {"allowed": True, "key": key, "kind": kind, "status": "pending", "token": token}
@@ -713,7 +722,8 @@ class RuntimeGuard:
             if action:
                 event_key = "send:" + reservation["token"]
                 event = conn.execute("SELECT at,next FROM guard_pace_events WHERE event_key=?", (event_key,)).fetchone()
-                delay = max(0, event["next"] - event["at"]) if event else PACE[action]["gap"] * self._pace_factor()
+                delay = (max(0, event["next"] - event["at"]) if event else
+                         PACE[action]["gap"] * self._pace_scale(action, self._pace_factor()))
                 conn.execute("INSERT INTO guard_pace_events(event_key,kind,at,next,status,token) "
                              "VALUES (?,?,?,?,?,?) ON CONFLICT(event_key) DO UPDATE SET "
                              "at=excluded.at,next=excluded.next,status=excluded.status",

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  tokenTaskStart, tokenTaskUpdate, tokenTaskEnd, tokenLedgerSnapshot, clearTokenLedger, TOKEN_LEDGER_MAX,
+  tokenTaskStart, tokenTaskUpdate, tokenTaskEnd, tokenTaskHistory, tokenLedgerSnapshot, clearTokenLedger, TOKEN_LEDGER_MAX,
 } from '../lib/tokens.mjs'
 
 test('session task ledger records measured tokens and ends idempotently', () => {
@@ -55,6 +55,32 @@ test('background tasks stay unmeasured until real beacon data arrives, then coun
     assert.equal(snap.sums.tasks, 1)
     assert.equal(snap.sums.unknown, 1, '没计量到的那条仍然如实留在 unknown 里')
     assert.equal(snap.sums.total, 3)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('session goal token slices retain their identity and meter baseline across ledger reads', () => {
+  const home = mkdtempSync(join(tmpdir(), 'dafeiyu-token-goal-'))
+  try {
+    const first = tokenTaskStart(home, { kind: 'session', sessionId: 'session-a', goalId: 'goal-a',
+      baseline: { input: 500, output: 50, total: 550 }, why: 'session' })
+    tokenTaskUpdate(home, first.id, { tokens: { input: 50, output: 10, total: 60 }, measured: true })
+    const open = tokenTaskHistory(home, { sessionId: 'session-a', goalId: 'goal-a' })
+    assert.equal(open.length, 1)
+    assert.equal(open[0].endedAt, '')
+    assert.deepEqual(open[0].baseline, { input: 500, output: 50, total: 550 })
+
+    tokenTaskEnd(home, first.id, { stopReason: 'user', tokens: { input: 50, output: 10, total: 60 } })
+    tokenTaskStart(home, { kind: 'session', sessionId: 'session-a', goalId: 'goal-a',
+      baseline: { input: 900, output: 120, total: 1020 }, why: 'resume' })
+    tokenTaskStart(home, { kind: 'session', sessionId: 'session-b', goalId: 'goal-b',
+      baseline: { input: 0, output: 0, total: 0 }, why: 'session' })
+
+    const sameGoal = tokenTaskHistory(home, { sessionId: 'session-a', goalId: 'goal-a' })
+    assert.equal(sameGoal.length, 2, 'repeated goal segments remain attributable to one durable goal')
+    assert.deepEqual(sameGoal.map(entry => entry.endedAt !== ''), [true, false])
+    assert.equal(sameGoal[0].tokens.total, 60)
+    assert.deepEqual(sameGoal[1].baseline, { input: 900, output: 120, total: 1020 })
+    assert.equal(tokenTaskHistory(home, { sessionId: 'session-b', goalId: 'goal-a' }).length, 0)
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 

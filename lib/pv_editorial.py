@@ -52,6 +52,10 @@ def ease(value):
     return 1 - (1 - max(0, min(1, value))) ** 3
 
 
+# 数字串和度数符号不能被拆行（「120°」被撕成「12」「0°」是最难看的排版事故）
+_NUMERIC = set("0123456789.,%-−+°=≥≤<>αβγθ")
+
+
 def wrap(draw, text, face, width):
     lines, line = [], ""
     for character in str(text):
@@ -59,8 +63,14 @@ def wrap(draw, text, face, width):
             lines.append(line)
             line = ""
         elif line and draw.textlength(line + character, font=face) > width:
-            lines.append(line)
-            line = character
+            carry = ""
+            if character in _NUMERIC:
+                while line and line[-1] in _NUMERIC:
+                    carry = line[-1] + carry
+                    line = line[:-1]
+            if line or carry:
+                lines.append(line)
+            line = carry + character
         else:
             line += character
     if line:
@@ -251,6 +261,221 @@ def place_host(image, draw, state, t, colors, compact=False):
     image.alpha_composite(driven, (x, y))
 
 
+def place_host_mini(image, draw, state, colors, target=262, right=1806, top=578):
+    """图形镜的小鱼标识：缩到角落，绝不压住左边几何图和右边标题。"""
+    avatar = state.get("dialogue_portrait") or host_avatar()
+    if avatar is None:
+        return
+    mouth = state.get("mouth", 0.0)
+    driven = avatar.render(mouth=mouth, expression="happy" if mouth > .45 else "neutral")
+    ratio = target / max(1, driven.height)
+    driven = driven.resize((max(1, int(driven.width * ratio)), target), Image.Resampling.LANCZOS)
+    width, height = driven.size
+    x, y = right - width, top
+    pad = 14
+    draw.rounded_rectangle((x - pad, y - pad + 4, x + width + pad, y + height + pad - 4), radius=24,
+                           fill=colors["panel"], outline=colors["muted"], width=2)
+    image.alpha_composite(driven, (x, y))
+
+
+# —— 几何讲解图（第九题：旋转门）——
+# 版式：左边一张会转的⊙O 示意图，右边是这两三行字。所有坐标是 1920x1080 定尺，
+# 圆的底边压在字幕条上沿（y=863）之上，所以字幕永远不会盖住图。
+DOOR_CX, DOOR_CY, DOOR_R = 498, 556, 262
+
+
+def _polar(cx, cy, r, deg):
+    a = math.radians(deg)
+    return (cx + r * math.cos(a), cy - r * math.sin(a))
+
+
+def _arc(draw, cx, cy, r, a1, a2, color, width=4):
+    if a2 - a1 < .1:
+        return
+    draw.arc((cx - r, cy - r, cx + r, cy + r), start=-a2, end=-a1, fill=color, width=width)
+
+
+def _arc_safe(draw, cx, cy, r, a1, a2, color, width=4):
+    while a1 < 0:
+        a1, a2 = a1 + 360, a2 + 360
+    while a1 >= 360:
+        a1, a2 = a1 - 360, a2 - 360
+    if a2 <= 360:
+        _arc(draw, cx, cy, r, a1, a2, color, width)
+    else:
+        _arc(draw, cx, cy, r, a1, 360, color, width)
+        _arc(draw, cx, cy, r, 0, a2 - 360, color, width)
+
+
+def _dash_arc(draw, cx, cy, r, a1, a2, color, width=4, dash=11, space=9):
+    if r <= 0 or a2 <= a1:
+        return
+    unit = math.degrees((dash + space) / r)
+    on = dash / (dash + space)
+    d = a1
+    while d < a2 - .3:
+        _arc_safe(draw, cx, cy, r, d, min(a2, d + unit * on), color, width)
+        d += unit
+
+
+def _wedge(cx, cy, r, a1, a2, steps=54):
+    return [(cx, cy)] + [_polar(cx, cy, r, a1 + (a2 - a1) * i / steps) for i in range(steps + 1)]
+
+
+def _head(draw, cx, cy, r, deg, color, size=17, back=.9):
+    """在弧上画一个指向逆时针方向的小箭头。"""
+    hx, hy = _polar(cx, cy, r, deg)
+    a = math.radians(deg)
+    tx, ty = -math.sin(a), -math.cos(a)   # 屏幕 y 向下，切向要翻
+    nx, ny = math.cos(a), -math.sin(a)
+    draw.polygon([(hx + tx * size * 1.5, hy + ty * size * 1.5),
+                  (hx - nx * size * back - tx * size * .4, hy - ny * size * back - ty * size * .4),
+                  (hx + nx * size * back - tx * size * .4, hy + ny * size * back - ty * size * .4)], fill=color)
+
+
+def _arrow(draw, p1, p2, color, size=20, width=6):
+    """两点之间一条直线箭头（漏气时那股空气）。"""
+    x1, y1 = p1
+    x2, y2 = p2
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy) or 1.0
+    ux, uy = dx / length, dy / length
+    draw.line((x1, y1, x2 - ux * size, y2 - uy * size), fill=color, width=width)
+    draw.polygon([(x2, y2),
+                  (x2 - ux * size * 1.7 - uy * size * .8, y2 - uy * size * 1.7 + ux * size * .8),
+                  (x2 - ux * size * 1.7 + uy * size * .8, y2 - uy * size * 1.7 - ux * size * .8)],
+                 fill=color)
+
+
+def _label(draw, colors, pos, text, color, size=32, back=None):
+    """圆心附近的标注：先垫一块底色，保证压在扇形上也看得清。"""
+    face = font(size, True)
+    w = draw.textlength(text, font=face)
+    x, y = pos
+    draw.rounded_rectangle((x - w/2 - 12, y - size*.78, x + w/2 + 12, y + size*.78),
+                           radius=8, fill=back or colors["bg"])
+    draw.text((x, y), text, font=face, fill=color, anchor="mm")
+
+
+def door_config(fig, t, duration):
+    """把镜头 id 翻译成图参数。id 是 plan 里唯一可以自由写的字符串字段。
+
+    几何上的硬约束：门洞 B 在 a0+α、C 在 a0+180，缝 = 180°−α。
+    想让 B 和 C 真的落在**同一个 120° 扇区**里（漏气演示），必须 α>60° 且玻璃边取在扇区之间。
+    a0=140 时：α=84 → B=224、C=320；玻璃 first 边取 210 → 扇区 [210,330]，两点都在里头。
+    """
+    base = dict(alpha=46.0, a0=140.0, glass=150.0, spin=0.0, rooms=True)
+    p = max(0.0, min(1.0, t / max(.05, duration * .86)))
+    if fig == "fig-door":
+        return dict(base, spin=15.0)
+    if fig == "fig-rooms":
+        return dict(base, spin=7.0, room_lines=True)
+    if fig == "fig-leak":
+        # 两个门洞挤进同一间：α=84（缝 96° 已经窄过 120°），玻璃放在 210 让 B、C 同屋
+        return dict(base, alpha=84.0, glass=210.0, airflow=True)
+    if fig == "fig-symm":
+        return dict(base, chords=True)
+    if fig == "fig-alpha":
+        return dict(base, gap=True, gap_text="180° − α")
+    if fig == "fig-rule":
+        # 用违规的摆法来讲规则：缝 96° 比 120° 窄，参照尺露在外面
+        return dict(base, alpha=84.0, glass=210.0, gap=True, ref120=True)
+    if fig == "fig-solve":
+        # α 从 84 降到 60：缝从窄过 120 一路张到正好 120
+        return dict(base, alpha=84.0 - 24.0 * ease(p), glass=210.0, gap=True, ref120=True)
+    if fig == "fig-edge":
+        return dict(base, alpha=60.0, glass=200.0, gap=True, tight=True, ref120=True,
+                    mark="差 120°，卡在点上")
+    if fig == "fig-answer":
+        return dict(base, alpha=60.0, glass=200.0, gap=True, tight=True)
+    if fig == "fig-outro":
+        # 收尾也留在图上：玻璃慢慢转，两个门洞卡在刚好不重合的位置
+        return dict(base, alpha=60.0, glass=200.0, spin=5.0, gap=True, tight=True)
+    return base
+
+
+def door_figure(draw, colors, t, alpha=40.0, a0=150.0, glass=150.0, spin=0.0,
+                rooms=True, gap=False, gap_text="", alpha_text="α",
+                airflow=False, labels=True, glass_dim=False, mark="",
+                chords=False, ref120=False, tight=False, room_lines=False):
+    """⊙O 里三扇间隔 120° 的玻璃，圆周上是中心对称的两个门洞 AB、CD。
+
+    spin 是玻璃每秒转多少度 —— 题里说玻璃能绕圆心转，这个数就是让画面真的转。
+    """
+    cx, cy, r = DOOR_CX, DOOR_CY, DOOR_R
+    a0, alpha = float(a0), float(alpha)
+    g = float(glass) + float(spin) * t
+    b1, b2 = a0, a0 + alpha                    # 门洞 AB
+    c1, c2 = a0 + 180, a0 + 180 + alpha        # 门洞 CD（关于 O 中心对称）
+    if rooms:
+        for i in range(3):
+            left = g + i * 120
+            draw.polygon(_wedge(cx, cy, r, left, left + 120),
+                         fill=colors["panel2"] if i % 2 else colors["panel"])
+    else:
+        draw.polygon(_wedge(cx, cy, r, 0, 360, 120), fill=colors["panel"])
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=colors["muted"], width=3)
+    for i in range(3):
+        tip = _polar(cx, cy, r, g + i * 120)
+        draw.line((cx, cy, tip[0], tip[1]), fill=colors["muted"] if glass_dim else colors["accent2"], width=9)
+    if room_lines:
+        for i in range(3):
+            left = g + i * 120
+            p = _polar(cx, cy, r * .8, left + 60)
+            _label(draw, colors, p, "120°", colors["accent2"], 30)
+    draw.ellipse((cx - 9, cy - 9, cx + 9, cy + 9), fill=colors["ink"])
+    # 两个门洞
+    _arc_safe(draw, cx, cy, r, b1, b2, colors["accent"], 17)
+    _arc_safe(draw, cx, cy, r, c1, c2, colors["accent2"], 17)
+    if chords:
+        for a, b, color in ((b1, b2, colors["accent"]), (c1, c2, colors["accent2"])):
+            pa, pb = _polar(cx, cy, r, a), _polar(cx, cy, r, b)
+            draw.line((pa[0], pa[1], pb[0], pb[1]), fill=color, width=5)
+        for a, b in ((b1, c1), (b2, c2)):
+            pa, pb = _polar(cx, cy, r, a), _polar(cx, cy, r, b)
+            draw.line((pa[0], pa[1], pb[0], pb[1]), fill=colors["muted"], width=2)
+    for deg in (b1, b2, c1, c2):
+        p = _polar(cx, cy, r, deg)
+        draw.ellipse((p[0] - 12, p[1] - 12, p[0] + 12, p[1] + 12), fill=colors["bg"])
+        draw.ellipse((p[0] - 9, p[1] - 9, p[0] + 9, p[1] + 9),
+                     fill=colors["accent"] if deg in (b1, b2) else colors["accent2"])
+    if tight:
+        for deg in (b2, c1):
+            p = _polar(cx, cy, r, deg)
+            draw.ellipse((p[0] - 22, p[1] - 22, p[0] + 22, p[1] + 22), outline=colors["accent"], width=4)
+    # 两个门洞之间那条缝
+    if gap and c1 - b2 > .5:
+        _dash_arc(draw, cx, cy, r, b2, c1, colors["ink"], 6)
+        if gap_text:
+            p = _polar(cx, cy, r * .62, (b2 + c1) / 2)
+            _label(draw, colors, p, gap_text, colors["ink"], 36)
+    if ref120:
+        # 120° 的参照尺：**一端压在缝的起点 B 上**，顺着缝量过去。
+        # 缝够 120° 时尺子的末端正好落到 C；缝不够时尺子会越过 C 伸出去一截 ——
+        # 一眼就能看出「窄了还差多少」，比拼两条不同半径的弧直观得多。
+        s, e = b2, b2 + 120
+        _arc_safe(draw, cx, cy, r - 40, s, e, colors["accent2"], 9)
+        p0 = _polar(cx, cy, r - 40, e)
+        p1 = _polar(cx, cy, r + 6, e)
+        draw.line((p0[0], p0[1], p1[0], p1[1]), fill=colors["accent2"], width=4)
+        _label(draw, colors, _polar(cx, cy, r - 92, b2 + 60), "120°", colors["accent2"], 34)
+    if airflow:
+        # 空气是直着穿过去的：从 B 点拉一条直线到 C 点，比沿圆周的弧更像漏气
+        pb, pc = _polar(cx, cy, r, b2), _polar(cx, cy, r, c1)
+        draw.line((pb[0], pb[1], pc[0], pc[1]), fill=colors["accent"], width=7)
+        _arrow(draw, pb, pc, colors["accent"], 22, 26)
+    if labels:
+        for name, deg in (("A", b1), ("B", b2), ("C", c1), ("D", c2)):
+            p = _polar(cx, cy, r + 56, deg)
+            draw.text(p, name, font=font(36, True), fill=colors["ink"], anchor="mm")
+        draw.text((cx + 18, cy + 16), "O", font=font(36, True), fill=colors["ink"])
+        if alpha_text:
+            p = _polar(cx, cy, r * .40, (b1 + b2) / 2)
+            _label(draw, colors, p, alpha_text, colors["accent"], 32)
+    if mark:
+        draw.text((cx, cy + r + 24), mark, font=font(27, True), fill=colors["accent"], anchor="mm")
+
+
 def render(shot, t, duration, state):
     theme = state.get("theme", "paper")
     if theme not in THEMES:
@@ -273,7 +498,18 @@ def render(shot, t, duration, state):
     rise = int((1 - ease(t / (.32 if energy in {"punchy", "surprise"} else .48))) * energy_amp)
     headline, body = shot.get("headline", ""), shot.get("body", "")
 
-    if scene in ("hook", "headline", "outro"):
+    if shot.get("id", "").startswith("fig-"):
+        # 图形镜：左边一张会动的⊙O 示意图，右边两行字。图形参数全部从镜头 id 解析，
+        # 这样不必给 plan schema 加新字段（production 校验是白名单）。
+        fig = door_config(shot.get("id", ""), t, duration)
+        door_figure(draw, colors, t, **fig)
+        # 右上角放小一号的鱼做主持，不抢图也不压标题（标题从 y=268 起、左边界 884）
+        place_host_mini(image, draw, state, colors)
+        typeset(draw, headline, (884, 268+rise, 900, 240), colors["ink"], 76, serif=True)
+        draw.rectangle((890, 548+rise, 890+int(ease(t/.7)*150), 556+rise), fill=colors["accent"])
+        typeset(draw, body, (890, 592+rise, 878, 170), colors["muted"], 34)
+
+    elif scene in ("hook", "headline", "outro"):
         typeset(draw, headline, (112, 267+rise, 1120, 340), colors["ink"], 118 if scene == "hook" else 106, serif=True)
         typeset(draw, body, (118, 667+rise, 1080, 130), colors["muted"], 34)
         draw.rectangle((114, 623+rise, 294+int(ease(t/.7)*160), 631+rise), fill=colors["accent"])

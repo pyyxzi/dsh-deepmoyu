@@ -82,7 +82,7 @@ async function withFixture(run) {
   const originals = {
     timeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout,
     interval: globalThis.setInterval, clearInterval: globalThis.clearInterval,
-    spawn: childProcess.spawn, call: McpClient.prototype.call, fetch: globalThis.fetch,
+    spawn: childProcess.spawn, start: McpClient.prototype.start, call: McpClient.prototype.call, fetch: globalThis.fetch,
     role: process.env.BILI_DUTY_ROLE, dutyHome: process.env.BILI_DUTY_HOME,
   }
   const timer = () => ({ unref() {}, cleared: false })
@@ -101,6 +101,7 @@ async function withFixture(run) {
     throw new Error('MANUAL_BROWSING_FIXTURE: unexpected subprocess')
   }
   syncBuiltinESMExports()
+  McpClient.prototype.start = async function() {}
   McpClient.prototype.call = async function(name, args) {
     calls.push({ name, args })
     if (name === 'bili_search') return { videos: [] }
@@ -163,11 +164,16 @@ async function withFixture(run) {
     assert.equal(res.code, 200, JSON.stringify(res.body))
     return res.body
   }
+  async function restartPlugin() {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+    apply(ctx, {})
+    await flush()
+  }
   try {
     apply(ctx, {})
     await flush()
     assert.equal(typeof handler, 'function')
-    await run({ addAgent, setUsage, clearUsage, running, idle, turnStart, turnEnd, selectPreset, execute, request, emit, flush, calls, tools, goalsById, goalChanges })
+    await run({ addAgent, setUsage, clearUsage, running, idle, turnStart, turnEnd, selectPreset, execute, request, emit, flush, calls, tools, goalsById, goalChanges, restartPlugin })
     assert.deepEqual(spawned, [], 'manual tool execution must not start a worker or Python process')
     assert.deepEqual(networkCalls, [], 'manual fixture must never reach an account or external endpoint')
   } finally {
@@ -186,6 +192,7 @@ async function withFixture(run) {
       childProcess.spawn = originals.spawn
       globalThis.fetch = originals.fetch
       McpClient.prototype.call = originals.call
+      McpClient.prototype.start = originals.start
       syncBuiltinESMExports()
       if (originals.role === undefined) delete process.env.BILI_DUTY_ROLE
       else process.env.BILI_DUTY_ROLE = originals.role
@@ -708,6 +715,63 @@ for (const resumeAction of ['resume', 'start']) {
   })
 }
 
+test('a paused goal resumed after plugin reload keeps prior token slices without charging pause-gap usage', async () => {
+  await withFixture(async f => {
+    const agent = f.addAgent('adopted-paused-goal')
+    await f.running(agent)
+    let turn = await f.turnStart(agent)
+    const started = await f.execute(agent, 'bili_feiyu', { action: 'start', maxRounds: 4 })
+    assert.equal(started.ok, true)
+    f.setUsage(agent, 550, 60)
+    await f.turnEnd(agent, turn)
+    await f.idle(agent)
+    await f.execute(agent, 'bili_feiyu', { action: 'stop' })
+    const paused = await f.request('/status')
+    assert.equal(paused.feiyu.tokens.thisRun, 60)
+    assert.equal(paused.tokenRounds.entries[0].tokens.total, 60)
+
+    // The durable session remains while the plugin (and its in-memory usage offset) reloads.
+    await f.restartPlugin()
+    f.setUsage(agent, 1650, 360) // ordinary pause-gap chat is included in the host's session meter.
+    await f.running(agent)
+    turn = await f.turnStart(agent)
+    const resumed = await f.execute(agent, 'bili_feiyu', { action: 'resume' })
+    assert.equal(resumed.ok, true)
+    const afterResume = await f.request('/status')
+    assert.equal(afterResume.feiyu.tokens.thisRun, 60, 'resume carries the earlier browsing slice, not pause-gap chat')
+    assertTotals(afterResume, 60)
+
+    f.setUsage(agent, 1700, 370)
+    await f.turnEnd(agent, turn)
+    await f.idle(agent)
+    await f.execute(agent, 'bili_feiyu', { action: 'stop' })
+    const ended = await f.request('/status')
+    assert.equal(ended.feiyu.tokens.thisRun, 120)
+    assertTotals(ended, 120)
+    assert.equal(ended.tokenRounds.entries.reduce((sum, entry) => sum + (entry.tokens?.total || 0), 0), 120,
+      'per-segment ledger rows sum to the one-session usage without overlap')
+
+    await f.restartPlugin()
+    f.setUsage(agent, 2700, 620) // another pause-gap conversation after reload.
+    await f.running(agent)
+    turn = await f.turnStart(agent)
+    const resumedAgain = await f.execute(agent, 'bili_feiyu', { action: 'resume' })
+    assert.equal(resumedAgain.ok, true)
+    const afterResumeAgain = await f.request('/status')
+    assert.equal(afterResumeAgain.feiyu.tokens.thisRun, 120)
+    assertTotals(afterResumeAgain, 120)
+    f.setUsage(agent, 2730, 620)
+    await f.turnEnd(agent, turn)
+    await f.idle(agent)
+    await f.execute(agent, 'bili_feiyu', { action: 'stop' })
+    const final = await f.request('/status')
+    assert.equal(final.feiyu.tokens.thisRun, 150)
+    assertTotals(final, 150)
+    assert.equal(final.tokenRounds.entries.reduce((sum, entry) => sum + (entry.tokens?.total || 0), 0), 150,
+      'repeated resume after reload keeps each measured slice exactly once')
+  })
+})
+
 test('disposing a manual browsing agent closes its ledger without relying on a final idle event', async () => {
   await withFixture(async f => {
     const agent = f.addAgent('manual-dispose', 'dafeiyu')
@@ -829,5 +893,40 @@ test('stopping a goal-free manual request uses the host cancellation contract an
     assertSingleEntry(ended, 200, 50)
     await f.idle(agent)
     assertTotals(await f.request('/status'), 250)
+  })
+})
+
+test('per-video history route combines a discovery, subtitle read and saved observation into a daily card', async () => {
+  await withFixture(async f => {
+    const agent = f.addAgent('video-history', 'dafeiyu')
+    const previousCall = McpClient.prototype.call
+    McpClient.prototype.call = async function(name, args) {
+      if (name === 'bili_search') return { videos: [{ bvid: 'BV14AHP6VExR', title: '一部有趣的测试视频', owner: { name: '测试作者' }, play: 120000 }] }
+      return previousCall.call(this, name, args)
+    }
+    try {
+      await f.running(agent)
+      const turn = await f.turnStart(agent)
+      await f.execute(agent, 'bili_search', { keyword: '有趣视频' })
+      await f.execute(agent, 'bili_subtitle', { bvid: 'BV14AHP6VExR' })
+      await f.execute(agent, 'bili_say', { bvid: 'BV14AHP6VExR', text: '这个转场的节奏挺好玩。' })
+      const now = new Date()
+      const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+      const result = await f.request(`/video-history?date=${date}`)
+      assert.equal(result.ok, true)
+      assert.equal(result.count, 1)
+      assert.deepEqual({ title: result.items[0].title, author: result.items[0].author, source: result.items[0].source,
+        subtitleStatus: result.items[0].subtitleStatus, lastAction: result.items[0].lastAction },
+      { title: '一部有趣的测试视频', author: '测试作者', source: '搜索：有趣视频', subtitleStatus: 'read', lastAction: '记录观察' })
+      assert.equal(result.journal, '', 'history reads do not generate or rewrite diaries')
+      const generated = await f.request('/journal/generate', { day: date }, 'POST')
+      assert.equal(generated.ok, true)
+      const journal = await f.request(`/journal?day=${date}`)
+      assert.match(journal.text, /这个转场的节奏挺好玩/)
+      assert.match(journal.text, /BV14AHP6VExR/)
+      assert.doesNotMatch(journal.text, /调用开始|调用完成|bili_subtitle/)
+      await f.turnEnd(agent, turn)
+      await f.idle(agent)
+    } finally { McpClient.prototype.call = previousCall }
   })
 })

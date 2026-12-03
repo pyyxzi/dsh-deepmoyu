@@ -1,4 +1,6 @@
 import test from 'node:test'
+import { offlineMcpStarts } from './helpers/mcp-start.mjs'
+offlineMcpStarts(test)
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
@@ -27,7 +29,7 @@ const TEXT = '镜头停在倒影上的那几秒，水面和光线的变化特别
 const immediate = () => new Promise(resolve => setImmediate(resolve))
 const successfulContracts = new Set()
 
-/** Executable 40-tool inventory. Every entry runs successfully below and is fenced in ordinary mode.
+/** Executable 42-tool inventory. Every entry runs successfully below and is fenced in ordinary mode.
  * The specialist suites additionally prove the deeper lifecycle/policy named in the final column.
  * New registration without a real contract fails the exact inventory assertion.
  */
@@ -46,6 +48,8 @@ export const TOOL_SURFACE_EVIDENCE = Object.freeze({
   bili_my_notices: [{ num: 100 }, 'readonly', 'memory-chain.test.mjs'],
   bili_learn: [{ action: 'add', kind: 'style', text: '先指出具体细节，再表达自己的判断。', from: 'fixture:surface' }, 'local', 'memory-center-routes.test.mjs'],
   bili_curiosity: [{ action: 'list' }, 'local', 'curiosity-routes.test.mjs'],
+  bili_journal: [{ action: 'status' }, 'local', 'daily-journal.test.mjs'],
+  bili_inbox: [{ num: 20 }, 'local', 'inbox.test.mjs'],
   bili_records: [{ type: 'activity', num: 3 }, 'local', 'memory-chain.test.mjs'],
   bili_soul: [{ action: 'append', section: 'mood', text: '刚读到的光线细节让我有点好奇。' }, 'local', 'memory-center-routes.test.mjs'],
   bili_taste: [{ action: 'digest' }, 'local', 'memory-chain.test.mjs'],
@@ -84,13 +88,13 @@ const readContracts = {
   bili_rank: ['bili_rank', { category: 'knowledge', day: 7 }, discovery],
   bili_hot_videos: ['bili_hot_videos', { pn: 3, ps: 50 }, discovery],
   bili_user_videos: ['bili_user_videos', { uid: UID, pn: 7, ps: 12, order: 'click', keyword: '合成投稿' }, discovery],
-  bili_received_replies: ['bili_received_replies', {}, out => { assert.equal(out.ok, true); assert.equal(out.items[0].reply_rpid, RPID); assert.equal(out.items[0].root_rpid, ROOT); assert.equal(out.items[0].can_reply, true); assert.equal(out.items[1].can_reply, false) }],
+  bili_received_replies: ['bili_received_replies', { num: 50, cursor: '', max_pages: 1 }, out => { assert.equal(out.ok, true); assert.equal(out.items[0].reply_rpid, RPID); assert.equal(out.items[0].root_rpid, ROOT); assert.equal(out.items[0].can_reply, true); assert.equal(out.items[1].can_reply, false) }],
   bili_my_notices: ['bili_my_notices', { num: 30 }, out => { assert.equal(out.ok, true); assert.equal(out.count, 7); assert.equal(out.likes[0].item_id, RPID); assert.equal(out.ats[0].uid, UID) }],
-  bili_my_dynamics: ['bili_my_dynamics', { num: 30 }, out => { assert.equal(out.ok, true); assert.equal(out.items[0].opus_id, OPUS); assert.equal(out.withComments, 1) }],
-  bili_opus_comments: ['bili_opus_comments', { opus_id: OPUS, num: 30 }, out => { assert.equal(out.ok, true); assert.equal(out.opus_id, OPUS); assert.equal(out.items[0].rpid, RPID); assert.equal(out.items[0].root, ROOT); assert.equal(out.items[0].can_reply, true) }],
-  bili_my_video_comments: ['bili_my_video_comments', { num: 30, videos: 10 }, out => { assert.equal(out.ok, true); assert.equal(out.items[0].rpid, RPID); assert.equal(out.items[0].root, ROOT); assert.equal(out.items[0].can_reply, true); assert.equal(out.items[1].can_reply, false) }],
-  bili_dm_inbox: ['bili_dm_list', { num: 30 }, out => { assert.equal(out.ok, true); assert.equal(out.items[0].uid, UID); assert.equal(out.items[0].msg_seqno, SEQ); assert.equal(out.items[0].can_reply, true); assert.equal(out.items[1].can_reply, false) }],
-  bili_dm_thread: ['bili_dm_thread', { talker_id: UID, num: 50 }, out => { assert.equal(out.ok, true); assert.equal(out.messages[0].sender_uid, UID); assert.equal(out.messages[0].msg_seqno, SEQ) }],
+  bili_my_dynamics: ['bili_my_dynamics', { num: 100, cursor: '', max_pages: 1 }, out => { assert.equal(out.ok, true); assert.equal(out.items[0].opus_id, OPUS); assert.equal(out.withComments, 1) }],
+  bili_opus_comments: ['bili_opus_comments', { opus_id: OPUS, num: 100, cursor: '', max_pages: 1 }, out => { assert.equal(out.ok, true); assert.equal(out.opus_id, OPUS); assert.equal(out.items[0].rpid, RPID); assert.equal(out.items[0].root, ROOT); assert.equal(out.items[0].can_reply, true) }],
+  bili_my_video_comments: ['bili_my_video_comments', { num: 30, videos: 10, cursor: '', max_pages: 1 }, out => { assert.equal(out.ok, true); assert.equal(out.items[0].rpid, RPID); assert.equal(out.items[0].root, ROOT); assert.equal(out.items[0].can_reply, true); assert.equal(out.items[1].can_reply, false) }],
+  bili_dm_inbox: ['bili_dm_list', { num: 100, cursor: '', max_pages: 1 }, out => { assert.equal(out.ok, true); assert.equal(out.items[0].uid, UID); assert.equal(out.items[0].msg_seqno, SEQ); assert.equal(out.items[0].can_reply, true); assert.equal(out.items[1].can_reply, false) }],
+  bili_dm_thread: ['bili_dm_thread', { talker_id: UID, num: 100, cursor: '', max_pages: 1 }, out => { assert.equal(out.ok, true); assert.equal(out.talker_id, UID); assert.equal(out.items[0].uid, UID); assert.equal(out.items[0].sender_uid, UID); assert.equal(out.items[0].msg_seqno, SEQ); assert.equal(out.items[0].is_me, false) }],
   bili_comments: ['bili_comments', { bvid: BV, num: 12 }, out => { assert.equal(out.comments[0].rpid, RPID); assert.equal(out.comments[0].member.mid, UID); assert.equal(out.comments[0].content, '合成评论里的倒影很好看。') }],
 }
 
@@ -115,7 +119,7 @@ const sourceReply = name => {
   if (name === 'bili_opus_comments') return { items: [{ rpid: RPID, root: ROOT, is_me: false }] }
   if (name === 'bili_my_video_comments') return { items: [{ bvid: BV, rpid: RPID, root: ROOT }, { bvid: BV, rpid: RPID, root: ROOT, is_me: true }] }
   if (name === 'bili_dm_list') return { items: [{ uid: UID, msg_seqno: SEQ, is_follow: true, days_ago: 0, said: '合成私信，仅在受控内存中使用' }, { uid: Number(UID), msg_seqno: SEQ, is_follow: true, days_ago: 0 }] }
-  if (name === 'bili_dm_thread') return { messages: [{ sender_uid: UID, msg_seqno: SEQ, text: '合成私信记录' }] }
+  if (name === 'bili_dm_thread') return { talker_id: UID, items: [{ uid: UID, sender_uid: UID, msg_seqno: SEQ, text: '合成私信记录', is_me: false }] }
   if (name === 'bili_comments') return { comments: [{ rpid: RPID, member: { mid: UID }, content: '合成评论里的倒影很好看。' }] }
   if (['bili_reply', 'bili_reply_opus', 'bili_send_message', 'bili_send_dynamic'].includes(name)) return { success: true, guard_status: 'sent', pace_token: 'c'.repeat(32), rpid_str: SENT, dynamic_id: OPUS }
   throw new Error('UNEXPECTED_DOWNSTREAM_TOOL: ' + name)
@@ -183,7 +187,7 @@ async function fixture(run, { permissions = false, worker = false, login = false
   }
   try {
     apply(ctx, {}); await immediate()
-    assert.deepEqual([...tools.keys()].sort(), Object.keys(TOOL_SURFACE_EVIDENCE).sort()); assert.equal(tools.size, 40)
+    assert.deepEqual([...tools.keys()].sort(), Object.keys(TOOL_SURFACE_EVIDENCE).sort()); assert.equal(tools.size, 42)
     await run({ root, home, fish, normal, goals, tools, calls, subprocesses, fetches, execute, request, child: () => child, async select(preset) { fish.session.header.agentPreset = preset; for (const fn of events.get('agent-preset/selected') || []) await fn(fish.id, preset); await immediate() } })
     if (!worker && !login && !installer) assert.deepEqual(subprocesses, [], 'read/local/send fixture must not run Python or any subprocess')
     if (!login) assert.deepEqual(fetches, [], 'MCP fixtures must not call a network endpoint')
@@ -219,6 +223,8 @@ test('local memory, ledgers, content preferences, status and video listing execu
   const learned = await f.execute('bili_learn'); assert.equal(learned.ok, true); assert.equal(learned.added, true); assert.ok(learned.id)
   assert.equal((await f.execute('bili_learn', { action: 'approve', id: learned.id })).review_required, true)
   const curiosity = await f.execute('bili_curiosity'); assert.equal(curiosity.ok, true); assert.ok(Array.isArray(curiosity.items))
+  const journal = await f.execute('bili_journal'); assert.equal(journal.ok, true); assert.equal(journal.evidenceCount, 0)
+  const inbox = await f.execute('bili_inbox'); assert.equal(inbox.ok, true); assert.equal(inbox.summary.total, 0)
   assert.equal((await f.execute('bili_soul')).ok, true)
   assert.match((await f.execute('bili_soul', { action: 'read' })).text, /光线细节/)
   const taste = await f.execute('bili_taste'); assert.equal(taste.ok, true); assert.equal(taste.enough, false)
@@ -307,7 +313,7 @@ test('bili_setup executes the actual installer to completion using only mocked p
   assert.fail('the controlled setup tool did not finish')
 }, { installer: true }))
 
-test('all 40 ordinary-session and post-exit stale handles fail mode_required before account, network or process IO', async () => fixture(async f => {
+test('all 42 ordinary-session and post-exit stale handles fail mode_required before account, network or process IO', async () => fixture(async f => {
   const handles = new Map(f.tools)
   for (const [name, spec] of handles) {
     const out = await spec.execute(structuredClone(TOOL_SURFACE_EVIDENCE[name][0]), { agent: f.normal })
@@ -318,8 +324,8 @@ test('all 40 ordinary-session and post-exit stale handles fail mode_required bef
   assert.deepEqual(f.calls, []); assert.deepEqual(f.fetches, []); assert.deepEqual(f.subprocesses, [])
 }))
 
-test('the 40-item evidence matrix references existing portable specialist suites', () => {
-  assert.equal(Object.keys(TOOL_SURFACE_EVIDENCE).length, 40)
+test('the 42-item evidence matrix references existing portable specialist suites', () => {
+  assert.equal(Object.keys(TOOL_SURFACE_EVIDENCE).length, 42)
   assert.deepEqual([...successfulContracts].sort(), Object.keys(TOOL_SURFACE_EVIDENCE).sort(), 'every registered tool must have completed a positive contract, not merely an invalid-input refusal')
   for (const [name, [args, category, file]] of Object.entries(TOOL_SURFACE_EVIDENCE)) {
     assert.ok(args && typeof args === 'object' && !Array.isArray(args), name)

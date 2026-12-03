@@ -13,7 +13,7 @@ async function fixture(run, { permission = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'fish-dm-conversation-')), home = join(root, 'bili-duty')
   mkdirSync(home)
   writeFileSync(join(home, 'config.json'), JSON.stringify({ autoReplyDm: permission,
-    dmReplyFollowedOnly: true, learnAutoReview: false, reportLevel: 'off', idleChatter: false }))
+    dmReplyFollowedOnly: true, dmReplyMaxAgeDays: 3, learnAutoReview: false, reportLevel: 'off', idleChatter: false }))
   const stateFile = join(home, 'state.json'), today = dayKey()
   writeFileSync(stateFile, JSON.stringify({ day: today, unrelated: 'keep', dmPerUser: { [UID]: { day: today, n: 3 } } }))
   const tools = new Map(), cleanups = [], calls = []
@@ -26,10 +26,13 @@ async function fixture(run, { permission = true } = {}) {
     webServer: { register() { return { dispose() {} } } },
   }
   let inbox = [incoming()]
-  const original = McpClient.prototype.call
+  const original = McpClient.prototype.call, originalStart = McpClient.prototype.start
+  // Manager startup is now explicit. Never let an offline fixture spawn Python.
+  McpClient.prototype.start = async function() {}
   McpClient.prototype.call = async (name, args) => {
     calls.push({ name, args })
     if (name === 'bili_dm_list') return { items: structuredClone(inbox) }
+    if (name === 'bili_dm_thread') return { talker_id: args.talker_id, items: structuredClone(inbox).map(item => ({ ...item, is_me: false })) }
     if (name === 'bili_send_message') return { success: true }
     throw Error('UNEXPECTED_PLATFORM_TOOL:' + name)
   }
@@ -40,6 +43,7 @@ async function fixture(run, { permission = true } = {}) {
   } finally {
     for (const off of cleanups.reverse()) try { await off() } catch {}
     McpClient.prototype.call = original
+    McpClient.prototype.start = originalStart
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -55,8 +59,13 @@ test('a verified new incoming message continues beyond three daily replies witho
   assert.equal(f.state().dmPerUser[UID].n, 4)
   assert.equal(f.state().unrelated, 'keep')
   assert.equal(f.calls.filter(row => row.name === 'bili_send_message').length, 1)
+  // Pacing now precedes the network preflight. Temporarily open only this
+  // fixture's local pace book to exercise the independent duplicate guard.
+  const savedPace = f.state().pace
+  writeFileSync(f.stateFile, JSON.stringify({ ...f.state(), pace: {} }))
   const again = await f.execute('bili_dm_reply', { uid: UID, msg_seqno: SEQ, text: '这条不能重复发。' })
-  assert.equal(again.alreadyReplied, true)
+  assert.equal(again.alreadyReplied, true, JSON.stringify(again))
+  writeFileSync(f.stateFile, JSON.stringify({ ...f.state(), pace: savedPace }))
   const next = String(BigInt(SEQ) + 1n)
   f.inbox([incoming({ msg_seqno: next })])
   const paced = await f.execute('bili_dm_reply', { uid: UID, msg_seqno: next, text: '有新消息也仍需按发送间隔等待。' })

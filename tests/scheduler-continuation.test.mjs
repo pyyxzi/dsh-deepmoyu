@@ -26,8 +26,8 @@ async function fixture(config, run) {
   const stateFile = join(home, 'state.json'), intervals = [], timers = [], children = [], cleanups = []
   writeFileSync(stateFile, '{}')
   const cp = createRequire(import.meta.url)('node:child_process')
-  const originals = { spawn: cp.spawn, call: McpClient.prototype.call, Date, setTimeout, clearTimeout, setInterval, clearInterval }
-  let now = at(12, 30), handler
+  const originals = { spawn: cp.spawn, start: McpClient.prototype.start, call: McpClient.prototype.call, Date, setTimeout, clearTimeout, setInterval, clearInterval }
+  let now = at(12, 30), handler, modelFailure
   globalThis.Date = class extends RealDate {
     constructor(...args) { super(...(args.length ? args : [now])) }
     static now() { return now }
@@ -44,13 +44,17 @@ async function fixture(config, run) {
     children.push({ child, args, env: options.env }); return child
   }
   syncBuiltinESMExports()
+  McpClient.prototype.start = async function () {}
   McpClient.prototype.call = async name => {
     if (name === 'bili_search') return { videos: [{ bvid: 'BV1234567890', title: '实际合成检索内容', duration: 120, pubdate: Math.floor(now / 1000) }] }
     if (name === 'bili_guard_status') return { seenVideos: {} }
     throw new Error('PLATFORM_IO_FORBIDDEN: ' + name)
   }
   const ctx = { logger: { info() {} }, settings: { describe: () => [] },
-    get: key => key === 'llm' ? { listProviders: () => [{ id: 'fixture' }] } : key === 'dshHomePath' ? (...parts) => join(root, ...parts) : key === 'agents' ? { list: () => [] } : undefined,
+    get: key => key === 'llm' ? { listProviders: () => [{ id: 'fixture' }],
+      resolveModelInfo: async () => ({ name: 'fixture' }),
+      prepareCall: async config => ({ config, async *stream() { yield { type: 'finish', reason: modelFailure ? { kind: 'error', failure: modelFailure } : { kind: 'stop' } } } }),
+    } : key === 'dshHomePath' ? (...parts) => join(root, ...parts) : key === 'agents' ? { list: () => [] } : undefined,
     tools: { register() { throw new Error('GLOBAL_TOOL_REGISTRATION_FORBIDDEN') } }, on() { return () => {} },
     effect(fn) { const off = fn(); if (typeof off === 'function') cleanups.push(off) },
     webServer: { register(route) { handler = route.handler; return { dispose() {} } } },
@@ -68,6 +72,8 @@ async function fixture(config, run) {
     await run({ home, children, timers, request, now: () => now, advance: ms => { now += ms }, setTime: value => { now = value },
       state: () => JSON.parse(readFileSync(stateFile, 'utf8')),
       writeState: patch => writeFileSync(stateFile, JSON.stringify(patch)),
+      async failModel(index, failure) { modelFailure = failure; await (await createRelayClient(children[index].env).post({ action: 'stream', options: { messages: [] } })).text(); await flush() },
+      async heartbeat() { const row = intervals.filter(row => row.ms === 30000 && !row.cancelled).at(-1); assert.ok(row); row.fire(); await flush() },
       status: () => request('/status', {}, 'GET'),
       async work(index, tool = 'bili_search') {
         const response = await backgroundMcpRequest({ id: index + 1, method: 'tools/call', params: { name: tool, arguments: tool === 'bili_search' ? { keyword: '合成实际检索' } : { kind: 'comment' } } }, createRelayClient(children[index].env))
@@ -76,7 +82,7 @@ async function fixture(config, run) {
         assert.notEqual(result.ok, false, JSON.stringify(result)); return result
       },
       async dispose() { for (const off of cleanups.splice(0).reverse()) { try { await off() } catch {} }; await flush() },
-      async spawnError(index) { children[index].child.exitCode = 1; children[index].child.emit('error', new Error('SYNTHETIC_SPAWN_FAILURE')); await flush() },
+      async spawnError(index) { children[index].child.exitCode = 1; children[index].child.emit('error', Object.assign(new Error('SYNTHETIC_SPAWN_FAILURE'), { code: 'ECONNRESET' })); await flush() },
       tick: async () => { intervals.find(row => row.ms === 60000).fire(); await flush() },
       async close(index, code = 0) { children[index].child.exitCode = code; children[index].child.emit('close', code); await flush() },
     })
@@ -85,7 +91,7 @@ async function fixture(config, run) {
     for (const off of cleanups.reverse()) { try { await off() } catch {} }
     Object.assign(globalThis, { Date: originals.Date, setTimeout: originals.setTimeout, clearTimeout: originals.clearTimeout,
       setInterval: originals.setInterval, clearInterval: originals.clearInterval })
-    cp.spawn = originals.spawn; McpClient.prototype.call = originals.call; syncBuiltinESMExports()
+    cp.spawn = originals.spawn; McpClient.prototype.start = originals.start; McpClient.prototype.call = originals.call; syncBuiltinESMExports()
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -113,6 +119,9 @@ test('failed peak/valley launches release only their own claim and can retry in 
   assert.equal(f.children.length, 1)
   await f.spawnError(0)
   assert.equal(f.state().windows?.[key], undefined)
+  await f.tick()
+  assert.equal(f.children.length, 1, 'a transient launch failure waits for its retry deadline')
+  f.advance(30000)
   await f.tick()
   assert.equal(f.children.length, 2)
   const state = f.state()
@@ -262,4 +271,61 @@ test('an explicit successful start clears both the prior hold and its reason', a
   assert.equal(f.state().bgWindowHoldReason, '')
   assert.equal((await f.status()).bgWindow.holdReason, '')
   await f.request('/pet/stop'); await f.close(0)
+}))
+
+test('daily attempts preserve structured authentication errors and do not auto-retry the same configuration', async () => fixture({}, async f => {
+  const launch = await f.request('/schedule', { scheduleEnabled: true, scheduleAllDay: true })
+  assert.equal(launch.schedule.ran, false)
+  assert.equal(launch.schedule.running, true)
+  await f.failModel(0, { code: 'AUTH', status: 401, message: 'private token body' })
+  f.children[0].child.stderr.emit('data', Buffer.from('Error: generic process failure\n'))
+  await f.close(0, 1)
+  const status = await f.status()
+  assert.equal(status.backgroundRun.errorDetail.code, 'AUTH')
+  assert.equal(status.backgroundRun.errorDetail.status, 401)
+  assert.doesNotMatch(status.backgroundRun.error, /private token body/)
+  f.advance(86400000)
+  await f.request('/schedule', { action: 'check' })
+  assert.equal(f.children.length, 1)
+  const schedule = (await f.request('/schedule', {}, 'GET')).schedule
+  assert.equal(schedule.blocked, true)
+  assert.equal(schedule.errorDetail.code, 'AUTH')
+  await f.request('/config', { backgroundModelId: 'fixture/new-model' })
+  await f.request('/schedule', { action: 'check' })
+  assert.equal(f.children.length, 2)
+  await f.request('/pet/stop'); await f.close(1)
+}))
+
+test('daily transient failures retry with exponential delay and only a completed task consumes the day', async () => fixture({ backgroundMinutes: 1 }, async f => {
+  await f.request('/schedule', { scheduleEnabled: true, scheduleAllDay: true })
+  await f.failModel(0, { code: 'TIMEOUT', status: 504 })
+  await f.close(0, 1)
+  assert.equal(f.state().schedule.completedDays.length, 0)
+  await f.request('/schedule', { action: 'check' }); assert.equal(f.children.length, 1)
+  f.advance(30000)
+  await f.request('/schedule', { action: 'check' }); assert.equal(f.children.length, 2)
+  await f.failModel(1, { code: 'TIMEOUT', status: 504 }); await f.close(1, 1)
+  f.advance(30000)
+  await f.request('/schedule', { action: 'check' }); assert.equal(f.children.length, 2)
+  f.advance(30000)
+  await f.request('/schedule', { action: 'check' }); assert.equal(f.children.length, 3)
+  f.advance(60000); await f.close(2)
+  assert.equal((await f.request('/schedule', {}, 'GET')).schedule.ran, true)
+  assert.equal(f.state().backgroundRecovery.scroll, undefined)
+  await f.request('/schedule', { action: 'check' }); assert.equal(f.children.length, 3)
+}))
+
+test('continuous windows share retry policy and keep an active lease alive beyond ten minutes', async () => fixture({
+  backgroundWindowStart: '09:00', backgroundWindowEnd: '21:00',
+}, async f => {
+  await f.request('/schedule', { action: 'check' })
+  const file = join(f.home, 'background-worker.json')
+  const job = JSON.parse(readFileSync(file, 'utf8')).jobId
+  for (let i = 0; i < 25; i++) { f.advance(30000); await f.heartbeat() }
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).jobId, job)
+  assert.ok(JSON.parse(readFileSync(file, 'utf8')).expiresAt > f.now())
+  await f.failModel(0, { code: 'FORBIDDEN', status: 403 }); await f.close(0, 1)
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')), null)
+  f.advance(3600000); await f.request('/schedule', { action: 'check' })
+  assert.equal(f.children.length, 1)
 }))

@@ -1,3 +1,4 @@
+import { VISION_VERDICT, pngFixture } from './helpers/vision-host.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs'
@@ -6,12 +7,13 @@ import { tmpdir } from 'node:os'
 
 const root = mkdtempSync(join(tmpdir(), 'fish-sticker-test-')), builtin = join(root, 'builtin')
 mkdirSync(builtin)
-const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j3ioAAAAASUVORK5CYII=', 'base64')
-const alternate = Buffer.concat([png, Buffer.from('another image')])
+const png = pngFixture('builtin')
+const alternate = pngFixture('another image')
 writeFileSync(join(builtin, '贴贴.png'), png)
 const priorBuiltin = process.env.DAFEIYU_STICKER_DIR
 process.env.DAFEIYU_STICKER_DIR = builtin
-const { listStickers, collectSticker, forgetSticker, readStickerImage, resolveSticker, safeName } = await import('../lib/sticker.mjs')
+const { listStickers, collectSticker: rawCollectSticker, forgetSticker, readStickerImage, resolveSticker, safeName } = await import('../lib/sticker.mjs')
+const collectSticker = (dir, options) => rawCollectSticker(dir, { ...options, review: options.review || (async () => ({ ...VISION_VERDICT, ok: true, source: 'model' })) })
 const { downloadStickerImage, publicImageUrl, isPublicImageAddress } = await import('../lib/sticker-download.mjs')
 const { createStickerAutomation, STICKER_DEFAULTS, clampStickerSettings, commentStickerCandidates } = await import('../lib/sticker-automation.mjs')
 const lookupImpl = async () => [{ address: '8.8.8.8', family: 4 }]
@@ -25,8 +27,8 @@ const collectionCfg = { ...STICKER_DEFAULTS, stickerAutoCollect: true, stickerCo
 test.after(() => { if (priorBuiltin === undefined) delete process.env.DAFEIYU_STICKER_DIR; else process.env.DAFEIYU_STICKER_DIR = priorBuiltin; rmSync(root, { recursive: true, force: true }) })
 
 test('sticker settings keep separate switches, exact defaults and bounded percentages/capacity', () => {
-  assert.deepEqual(STICKER_DEFAULTS, { stickerAutoCollect: false, stickerCollectProbability: 35, stickerCollectCooldown: 60, stickerAutoSend: false, stickerSendProbability: 30, stickerSendCooldown: 180, stickerCapacity: 100, stickerReview: false, stickerJudge: true })
-  assert.deepEqual(clampStickerSettings({ stickerAutoCollect: 'true', stickerAutoSend: true, stickerReview: 'true', stickerCollectProbability: 200, stickerSendProbability: -10, stickerCollectCooldown: -3, stickerSendCooldown: 999999, stickerCapacity: 500 }), { stickerAutoCollect: false, stickerAutoSend: true, stickerReview: false, stickerCollectProbability: 100, stickerSendProbability: 0, stickerCollectCooldown: 0, stickerSendCooldown: 86400, stickerCapacity: 100 })
+  assert.deepEqual(STICKER_DEFAULTS, { stickerAutoCollect: false, stickerCollectProbability: 35, stickerCollectCooldown: 60, stickerAutoSend: false, stickerSendProbability: 30, stickerSendCooldown: 180, stickerCapacity: 150, stickerReview: false, stickerJudge: true, stickerAutoReview: true, stickerVisionModelId: '' })
+  assert.deepEqual(clampStickerSettings({ stickerAutoCollect: 'true', stickerAutoSend: true, stickerReview: 'true', stickerCollectProbability: 200, stickerSendProbability: -10, stickerCollectCooldown: -3, stickerSendCooldown: 999999, stickerCapacity: 500 }), { stickerAutoCollect: false, stickerAutoSend: true, stickerReview: false, stickerCollectProbability: 100, stickerSendProbability: 0, stickerCollectCooldown: 0, stickerSendCooldown: 86400, stickerCapacity: 150, stickerJudge: true })
   assert.equal(clampStickerSettings({ stickerReview: true }).stickerReview, true)
 })
 
@@ -57,7 +59,7 @@ test('collection preserves provenance/state, deduplicates URL/content and keeps 
   const state = JSON.parse(readFileSync(join(dir, 'state.json')))
   assert.equal(state.tokensTotal, 1234); assert.deepEqual(state.unrelated, { retained: true })
   assert.equal(state.stickers.惊喜.sourceUrl, url); assert.equal(state.stickers.惊喜.bvid, 'BV1234567890'); assert.equal(state.stickers.惊喜.rpid, '12345678901234567')
-  assert.deepEqual(state.stickers.惊喜.tags, ['开心'])
+  assert.ok(VISION_VERDICT.tags.every(tag => state.stickers.惊喜.tags.includes(tag)))
   assert.equal((await collectSticker(dir, { name: '另一个名字', url, lookupImpl, fetchImpl: () => { throw new Error('must not redownload') } })).duplicate, true)
   assert.equal((await collectSticker(dir, { name: '同内容', url: 'https://images.example.com/changed-url.png', lookupImpl, fetchImpl: imageFetch })).duplicate, true)
   assert.equal((await collectSticker(dir, { name: '同内置', url: 'https://images.example.com/builtin.png', lookupImpl, fetchImpl: async () => new Response(png) })).duplicate, true)
@@ -127,6 +129,7 @@ test('queued and inflight source cancellation prevent disk writes without disabl
   let requests = 0, started
   const begun = new Promise(resolve => { started = resolve })
   const auto = createStickerAutomation({ stateDir: dir, getConfig: () => collectionCfg, random: () => 0,
+    judge: async () => ({ ...VISION_VERDICT, ok: true, source: 'model' }),
     collect: (stateDir, opts) => collectSticker(stateDir, { ...opts, lookupImpl, fetchImpl: async () => { requests++; if (requests === 1) { started(); return new Promise(() => {}) }; return new Response(alternate) } }) })
   auto.offer(comments('queued'), 'BV1234567890', { signal: queued.signal }); queued.abort(new Error('round stopped'))
   await flush(); assert.equal(requests, 0)

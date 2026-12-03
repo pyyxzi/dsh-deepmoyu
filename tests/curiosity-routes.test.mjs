@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply } from '../index.js'
 import { McpClient } from '../lib/mcp.mjs'
+import { stubMcpStart } from './helpers/mcp-start.mjs'
+import { createPromptFixture } from './helpers/prompt-fixture.mjs'
 
 const BV = 'BV1234567890', OTHER = 'BV1234567891'
 const immediate = () => new Promise(resolve => setImmediate(resolve))
@@ -18,6 +20,7 @@ async function curiosityHome(run) {
   const stateFile = join(home, 'state.json')
   writeFileSync(stateFile, JSON.stringify({ unrelated: { keep: 73 }, seenVideos: {} }))
   const fixtures = [], calls = [], transport = McpClient.prototype.call
+  const restoreStart = stubMcpStart()
   let subtitleReply = () => ({ text: '纸片一张一张移动，定格拍摄才形成连续画面。', segments: 1,
     segments_detail: [{ from: 12, to: 15, content: '纸片一张一张移动，定格拍摄才形成连续画面。' }] })
   McpClient.prototype.call = async (name, args) => {
@@ -26,7 +29,7 @@ async function curiosityHome(run) {
     throw new Error('UNEXPECTED_PLATFORM_IO: ' + name)
   }
   const addHost = async ({ goalStore = new Map() } = {}) => {
-    const tools = new Map(), otherTools = new Map(), events = new Map(), sections = new Map(), cleanups = [], goalsByAgent = goalStore
+    const tools = new Map(), otherTools = new Map(), events = new Map(), prompts = createPromptFixture(), cleanups = [], goalsByAgent = goalStore
     let goalSequence = 0
     const fish = { id: 'curiosity-fish', status: 'idle', session: { id: 'curiosity-fish', header: { agentPreset: 'dafeiyu' }, log: [] },
       ctx: { tools: { register(spec) { tools.set(spec.name, spec); return () => tools.delete(spec.name) } } } }
@@ -46,7 +49,7 @@ async function curiosityHome(run) {
         if (key === 'dshHomePath') return (...parts) => join(root, ...parts)
         if (key === 'agents') return { list: () => [fish, otherFish, normal], get: id => [fish, otherFish, normal].find(row => row.id === id) }
         if (key === 'goals') return goals
-        if (key === 'systemPrompt') return { getSectionOrder: () => 600, section(spec) { sections.set(spec.name, spec); return () => sections.delete(spec.name) } }
+        if (key === 'systemPrompt') return prompts.service
       },
       tools: { register() { throw new Error('GLOBAL_TOOL_LEAK') } },
       on(name, fn) { const rows = events.get(name) || []; rows.push(fn); events.set(name, rows); return () => events.set(name, rows.filter(row => row !== fn)) },
@@ -73,7 +76,7 @@ async function curiosityHome(run) {
       execute: (args, agent = fish) => captured.execute(args, { agent }),
       read: (bvid = BV, agent = fish) => tools.get('bili_subtitle').execute({ bvid, with_time: true }, { agent }),
       mark: (bvid = BV) => tools.get('bili_seen').execute({ action: 'mark', bvid, note: '只标记，不能作为内容证据' }, { agent: fish }),
-      prompt: agent => String(sections.get('bili:dafeiyu')?.text({ agent }) || ''),
+      prompt: agent => prompts.render({ agent }), stablePrompt: agent => prompts.stable({ agent }), livePrompt: agent => prompts.live({ agent }),
       async reload() { await f.close(); return addHost({ goalStore: goalsByAgent }) },
       async close() { for (const off of cleanups.reverse()) { try { await off() } catch {} } },
     }
@@ -88,6 +91,7 @@ async function curiosityHome(run) {
   } finally {
     for (const f of fixtures.reverse()) await f.close()
     McpClient.prototype.call = transport
+    restoreStart()
     rmSync(root, { recursive: true, force: true })
   }
 }

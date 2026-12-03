@@ -9,6 +9,7 @@ import { apply } from '../index.js'
 import { createRelayClient, createRelayAdapter } from '../lib/model-relay-adapter.mjs'
 import { RELAY_PROVIDER } from '../lib/model-relay.mjs'
 import { McpClient } from '../lib/mcp.mjs'
+import { stubMcpStart } from './helpers/mcp-start.mjs'
 import { backgroundMcpRequest } from '../lib/background-mcp.mjs'
 import { backgroundToolNames, toolInputSchema, validateToolArguments } from '../lib/background-tools.mjs'
 
@@ -118,6 +119,7 @@ test('stopping during DM qualification never submits a new send after the pendin
   const cli = join(root, 'mock-cli.js'); writeFileSync(cli, '// child spawn mocked')
   writeFileSync(join(home, 'config.json'), JSON.stringify({ dshBin: cli, learnAutoReview: false, backgroundModelId: 'buddy/fixture', reportLevel: 'off', autoReplyDm: true }))
   const cp = createRequire(import.meta.url)('node:child_process'), originalSpawn = cp.spawn, originalCall = McpClient.prototype.call
+  const restoreStart = stubMcpStart()
   const cleanups = []
   let handler, childEnv, child, reads = 0, sends = 0, releaseRead, readStarted
   const reading = new Promise(resolve => { readStarted = resolve })
@@ -128,11 +130,12 @@ test('stopping during DM qualification never submits a new send after the pendin
     if (options.env?.BILI_DUTY_RELAY_CAPABILITY) { child = proc; childEnv = options.env }
     return proc
   }; syncBuiltinESMExports()
-  McpClient.prototype.call = async function(name) {
+  McpClient.prototype.call = async function(name, args) {
     calls.push(name)
-    if (name === 'bili_dm_list') {
+    if (name === 'bili_dm_thread') {
+      assert.deepEqual(args, { talker_id: '123', num: 30, max_pages: 1 })
       if (++reads === 1) { readStarted(); await released }
-      return { items: [{ uid: '123', msg_seqno: '456', is_follow: true, days_ago: 0 }] }
+      return { talker_id: '123', items: [{ uid: '123', sender_uid: '123', msg_seqno: '456', text: '合成的新来信', is_me: false, is_follow: true, days_ago: 0 }] }
     }
     if (name === 'bili_send_message') { sends++; return { success: true } }
     throw new Error('unexpected MCP call ' + name)
@@ -160,6 +163,7 @@ test('stopping during DM qualification never submits a new send after the pendin
     releaseRead(); await settled
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(sends, 0)
+    assert.deepEqual(calls, ['bili_dm_thread'], 'the stopped read cannot trigger any follow-up account action')
     assert.ok(!calls.includes('bili_send_message'))
     child.emit('close', null)
     // A fresh task still works: cancelled execution context must not bleed into it.
@@ -173,6 +177,7 @@ test('stopping during DM qualification never submits a new send after the pendin
     releaseRead()
     for (const cleanup of cleanups.reverse()) { try { cleanup() } catch {} }
     cp.spawn = originalSpawn; syncBuiltinESMExports(); McpClient.prototype.call = originalCall
+    restoreStart()
     rmSync(root, { recursive: true, force: true })
   }
 })

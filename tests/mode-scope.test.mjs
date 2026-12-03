@@ -9,6 +9,8 @@ import { resolveSessionPreset, personaScope } from '../lib/mode.mjs'
 import { soulTemplate, soulSetSection } from '../lib/persona.mjs'
 import { learnAdd, learnDecide } from '../lib/learn.mjs'
 import { McpClient } from '../lib/mcp.mjs'
+import { stubMcpStart } from './helpers/mcp-start.mjs'
+import { createPromptFixture } from './helpers/prompt-fixture.mjs'
 
 const immediate = () => new Promise(resolve => setImmediate(resolve))
 const fishGoal = id => ({ id: 'goal-' + id, objective: '🐟 鲸鱼摸鱼模式：isolated fixture', phase: 'active', activation: 'armed', revision: 1, roundsStarted: 1, maxGoalRounds: 4 })
@@ -22,7 +24,7 @@ async function fixture({ scoped = true } = {}) {
   const approved = learnDecide(learned.ledger, learned.id, 'approve', 'fixture human approval')
   writeFileSync(join(home, 'state.json'), JSON.stringify({ learn: approved.ledger }))
   writeFileSync(join(home, 'soul.md'), soulSetSection(soulTemplate(), 'mood', '- SOUL_SCOPE_SENTINEL 好奇但不必每次开口。'))
-  const agents = [], presets = new Map(), goals = new Map(), events = new Map(), sections = new Map(), cleanups = [], changes = [], calls = []
+  const agents = [], presets = new Map(), goals = new Map(), events = new Map(), prompts = createPromptFixture(), cleanups = [], changes = [], calls = []
   let http, rootRegistrations = 0, reply = () => ({ success: true })
   const ctx = {
     logger: { info() {} }, settings: { describe: () => [] },
@@ -31,7 +33,7 @@ async function fixture({ scoped = true } = {}) {
       if (key === 'agents') return { list: () => agents, get: id => agents.find(agent => agent.id === id) }
       if (key === 'sessionProjections') return { stateOf: (session, name) => name === 'agentPreset' ? presets.get(session.id) : undefined }
       if (key === 'goals') return goalService
-      if (key === 'systemPrompt') return { getSectionOrder: () => 600, section(spec) { sections.set(spec.name, spec); return () => sections.delete(spec.name) } }
+      if (key === 'systemPrompt') return prompts.service
     },
     tools: { register() { rootRegistrations++; throw new Error('GLOBAL_TOOL_REGISTRATION_FORBIDDEN') } },
     on(name, fn) { const list = events.get(name) || []; list.push(fn); events.set(name, list); return () => events.set(name, list.filter(item => item !== fn)) },
@@ -46,6 +48,7 @@ async function fixture({ scoped = true } = {}) {
     clear(agent) { changes.push({ action: 'clear', agent: agent.id }); goals.delete(agent.id) },
   }
   const original = McpClient.prototype.call
+  const restoreStart = stubMcpStart()
   McpClient.prototype.call = async function(name, args) { calls.push({ name, args }); return reply(name, args) }
   const emit = async (name, ...args) => { for (const fn of [...(events.get(name) || [])]) await fn(...args); await immediate() }
   const add = async (id, preset, goal) => {
@@ -69,10 +72,10 @@ async function fixture({ scoped = true } = {}) {
   }
   apply(ctx, {}); await immediate()
   return { ctx, add, select, emit, request, events, goals, changes, calls, presets,
-    prompt: agent => String(sections.get('bili:dafeiyu')?.text({ agent }) || ''),
+    prompt: agent => prompts.render({ agent }), stablePrompt: agent => prompts.stable({ agent }), livePrompt: agent => prompts.live({ agent }),
     setReply(value) { reply = value },
     rootRegistrations: () => rootRegistrations,
-    async close() { for (const cleanup of cleanups.reverse()) try { await cleanup() } catch {}; McpClient.prototype.call = original; rmSync(root, { recursive: true, force: true }) },
+    async close() { for (const cleanup of cleanups.reverse()) try { await cleanup() } catch {}; McpClient.prototype.call = original; restoreStart(); rmSync(root, { recursive: true, force: true }) },
   }
 }
 
@@ -83,10 +86,15 @@ test('role tools are physically scoped, switch out disposes only that session, a
     assert.equal(f.rootRegistrations(), 0); assert.ok(fishA.tools.size >= 38); assert.equal(normal.tools.size, 0)
     const stale = fishA.tools.get('bili_search'), staleMemory = fishA.tools.get('bili_soul')
     assert.match(f.prompt(fishA), /PERSONA_SCOPE_SENTINEL/); assert.match(f.prompt(fishA), /SOUL_SCOPE_SENTINEL/); assert.match(f.prompt(fishA), /LEARNING_SCOPE_SENTINEL/)
+    assert.match(f.stablePrompt(fishA), /PERSONA_SCOPE_SENTINEL/)
+    assert.doesNotMatch(f.stablePrompt(fishA), /SOUL_SCOPE_SENTINEL|LEARNING_SCOPE_SENTINEL/)
+    assert.match(f.livePrompt(fishA), /SOUL_SCOPE_SENTINEL/)
     assert.equal(f.prompt(normal), '')
+    assert.equal(f.stablePrompt(normal), ''); assert.equal(f.livePrompt(normal), '')
     assert.equal((await stale.execute({ keyword: 'wrong context' }, { agent: normal, role: 'background' })).reason, 'mode_required')
     await f.select(fishA, 'standard')
     assert.equal(fishA.tools.size, 0); assert.ok(fishB.tools.size >= 38); assert.equal(f.prompt(fishA), '')
+    assert.equal(f.livePrompt(fishA), '')
     assert.equal((await stale.execute({ keyword: 'after exit' }, { agent: fishA })).reason, 'mode_required')
     assert.equal((await staleMemory.execute({ action: 'read' }, { agent: fishA })).reason, 'mode_required')
     assert.equal((await stale.execute({}, {})).reason, 'mode_required'); assert.deepEqual(f.calls, [])
@@ -119,15 +127,24 @@ test('mode exit during an awaited read fences later sends without touching anoth
     const fish = await f.add('pending-dm', 'dafeiyu'), other = await f.add('other-fish', 'dafeiyu', fishGoal('other-fish'))
     let release, entered
     const began = new Promise(resolve => { entered = resolve })
-    f.setReply(async name => {
-      if (name === 'bili_dm_list') { entered(); await new Promise(resolve => { release = resolve }); return { items: [{ uid: '123', msg_seqno: '456', is_follow: true, days_ago: 0 }] } }
+    f.setReply(async (name, args) => {
+      if (name === 'bili_dm_thread') {
+        assert.deepEqual(args, { talker_id: '123', num: 30, max_pages: 1 })
+        entered(); await new Promise(resolve => { release = resolve })
+        return { talker_id: '123', items: [{ uid: '123', sender_uid: '123', msg_seqno: '456', text: '合成的新来信', is_me: false, is_follow: true, days_ago: 0 }] }
+      }
       return { success: true }
     })
-    const call = fish.tools.get('bili_dm_reply').execute({ uid: '123', msg_seqno: '456', text: '倒影那段确实有意思。' }, { agent: fish })
+    const handle = fish.tools.get('bili_dm_reply')
+    const call = handle.execute({ uid: '123', msg_seqno: '456', text: '倒影那段确实有意思。' }, { agent: fish })
     const settled = call.then(value => value, error => ({ code: error.code }))
     await began; await f.select(fish, null); release()
-    assert.equal((await settled).code, 'MODE_REQUIRED')
+    const outcome = await settled
+    assert.equal(outcome.code, 'DM_PREFLIGHT_FAILED', 'cancelled context verification cannot authorize a send')
+    assert.equal(outcome.ok, false)
+    assert.equal((await handle.execute({ uid: '123', msg_seqno: '456', text: '旧句柄也不能再发送。' }, { agent: fish })).reason, 'mode_required')
     assert.equal(f.calls.filter(item => item.name === 'bili_send_message').length, 0)
+    assert.deepEqual(f.calls.map(item => item.name), ['bili_dm_thread'], 'mode exit prevents later account calls')
     assert.equal(f.goals.get(other.id).phase, 'active'); assert.equal(f.prompt(fish), '')
   } finally { await f.close() }
 })

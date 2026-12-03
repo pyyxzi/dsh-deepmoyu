@@ -1,5 +1,5 @@
 {
-  "version": "2.8.2",
+  "version": "3.0.3",
   "scope": "Isolated positive contracts, not real platform sends",
   "tools": [
     {
@@ -201,6 +201,16 @@
       "tool": "bili_config",
       "category": "local",
       "specialist": "authorization.test.mjs"
+    },
+    {
+      "tool": "bili_journal",
+      "category": "local",
+      "specialist": "daily-journal.test.mjs"
+    },
+    {
+      "tool": "bili_inbox",
+      "category": "local",
+      "specialist": "inbox.test.mjs"
     }
   ]
 }

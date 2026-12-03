@@ -8,6 +8,8 @@ import { apply } from '../index.js'
 import { learnAdd, learnDecide } from '../lib/learn.mjs'
 import { readRecordEvents } from '../lib/records.mjs'
 import { McpClient } from '../lib/mcp.mjs'
+import { stubMcpStart } from './helpers/mcp-start.mjs'
+import { createPromptFixture } from './helpers/prompt-fixture.mjs'
 import { mutateLearningStateSync } from '../lib/learn-store.mjs'
 import { DAFEIYU_DEFAULT_PERSONA } from '../lib/persona.mjs'
 
@@ -21,7 +23,7 @@ async function fixture(run) {
     autoComment: false, autoMoment: false, autoReplyDm: false, replyToComments: false, pvAuto: false, keywords: ['足球'] }))
   const stateFile = join(home, 'state.json')
   writeFileSync(stateFile, JSON.stringify({ unrelated: 'retain-me' }))
-  const tools = new Map(), events = new Map(), sections = new Map(), cleanups = [], agents = []
+  const tools = new Map(), events = new Map(), prompts = createPromptFixture(), cleanups = [], agents = []
   const fish = { id: 'learning-fish', status: 'idle', session: { id: 'learning-fish', header: { agentPreset: 'dafeiyu' }, log: [] },
     ctx: { tools: { register(spec) { tools.set(spec.name, spec); return () => tools.delete(spec.name) } } } }
   const normal = { id: 'learning-normal', session: { header: { agentPreset: 'standard' } }, ctx: { tools: { register() { throw new Error('NORMAL_TOOL_LEAK') } } } }
@@ -34,7 +36,7 @@ async function fixture(run) {
     get(key) {
       if (key === 'dshHomePath') return (...parts) => join(root, ...parts)
       if (key === 'agents') return { list: () => agents, get: id => agents.find(row => row.id === id) }
-      if (key === 'systemPrompt') return { getSectionOrder: () => 600, section(spec) { sections.set(spec.name, spec); return () => sections.delete(spec.name) } }
+      if (key === 'systemPrompt') return prompts.service
     },
     tools: { register() { throw new Error('GLOBAL_TOOL_LEAK') } },
     on(name, fn) { const handlers = events.get(name) || []; handlers.push(fn); events.set(name, handlers); return () => events.set(name, handlers.filter(row => row !== fn)) },
@@ -42,6 +44,7 @@ async function fixture(run) {
     webServer: { register(route) { handler = route.handler; return { dispose() {} } } },
   }
   const transport = McpClient.prototype.call
+  const restoreStart = stubMcpStart()
   McpClient.prototype.call = async (name, args) => {
     if (name === 'bili_search') return { videos: [], total: 0, fixture: true }
     if (name === 'bili_subtitle') return { bvid: args.bvid, text: '隔离测试中的真实合成字幕原文', segments: 1 }
@@ -64,12 +67,13 @@ async function fixture(run) {
       search: (keyword, agent = fish) => tools.get('bili_search').execute({ keyword }, { agent }),
       read: (bvid, agent = fish) => tools.get('bili_subtitle').execute({ bvid }, { agent }),
       state: () => JSON.parse(readFileSync(stateFile, 'utf8')),
-      prompt: agent => String(sections.get('bili:dafeiyu')?.text({ agent }) || ''),
+      prompt: agent => prompts.render({ agent }), stablePrompt: agent => prompts.stable({ agent }), livePrompt: agent => prompts.live({ agent }),
       async select(preset) { fish.session.header.agentPreset = preset; fish.session.log.push({ type: 'agent-preset/selected', data: { agentPreset: preset } }); for (const fn of events.get('agent-preset/selected') || []) await fn(fish.id, preset); await immediate() },
     })
   } finally {
     for (const off of cleanups.reverse()) { try { await off() } catch {} }
     McpClient.prototype.call = transport
+    restoreStart()
     rmSync(root, { recursive: true, force: true })
   }
 }
@@ -114,10 +118,14 @@ test('learning tool stores applicability pending, recalls by query after human a
   assert.equal(f.state().unrelated, 'retain-me')
   assert.equal(f.prompt(f.normal), '')
   assert.match(f.prompt(f.fish), /认真接住具体问题/)
+  assert.equal(f.livePrompt(f.normal), '')
+  assert.match(f.livePrompt(f.fish), /认真接住具体问题/)
+  assert.doesNotMatch(f.stablePrompt(f.fish), /认真接住具体问题/)
   await f.request('/learn', { decision: 'reject', id: added.id, why: '人工撤销' })
   assert.equal((await f.execute({ action: 'feedback', id: added.id, outcome: 'helpful', note: '撤销后不可实践' })).ok, false)
   assert.equal((await f.execute({ action: 'inject', query: '认真问题' })).chars, 0)
   assert.doesNotMatch(f.prompt(f.fish), /认真接住具体问题/)
+  assert.doesNotMatch(f.livePrompt(f.fish), /认真接住具体问题/)
 }))
 
 test('a saved custom persona globally replaces the default voice while approved learning remains readable and subordinate', async () => fixture(async f => {

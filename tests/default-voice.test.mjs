@@ -50,6 +50,16 @@ test('the new default keeps the host interpolation and mode capability contracts
   }
 })
 
+test('preset and charter use a natural Bilibili comment voice with scoped action-aside rules', () => {
+  for (const text of [persona.config.prefix, charter]) {
+    assert.match(text, /视频评论、楼层回复和动态评论回复.*不用括号、方括号或星号/)
+    assert.match(text, /只约束评论区正文.*不扩展到会话闲聊、私信、动态正文或视频脚本/)
+    assert.match(text, /贴吧老哥.*直白、自嘲/)
+    assert.match(text, /\[doge\].*不每条都带/)
+    assert.match(text, /必要的括号补充、术语、公式、代码和平台表情照常/)
+  }
+})
+
 test('the shipped preset and charter keep browsing dialogue in character without mandatory selection reports', () => {
   for (const text of [persona.config.prefix, charter]) {
     assert.match(text, /新开会话刷.*普通消息、工具前后接话/)
@@ -85,8 +95,8 @@ test('a fresh install receives the same voice charter and an existing custom cha
     voiceContract(installed)
     assert.match(installed, /不要求挑出某秒某句写影评或清单/)
     assert.match(installed, /本地报告与回看链接可以保留真实时间锚点/)
-    assert.match(installed, /日报.*只追加/)
-    assert.match(installed, /full才展开，off不写日报/)
+    assert.match(installed, /日报.*插件每天按北京时间整理真实阅读/)
+    assert.match(installed, /独立的日报开关控制是否生成/)
     const custom = '# 使用者自己写的章程\n保留这份本地表达偏好。\n'
     writeFileSync(join(home, 'duty.md'), custom)
     // Simulate an older shipped baseline to exercise the real custom-file upgrade branch.

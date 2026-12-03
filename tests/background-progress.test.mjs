@@ -24,7 +24,7 @@ test('a clean background relay carries unfinished and deferred work into its fir
     updateMirror: false, autoComment: false, replyToComments: false, autoReplyDm: false, autoMoment: false,
     browseRecentDays: 7, keywords: ['科技'] }))
   const cp = createRequire(import.meta.url)('node:child_process')
-  const original = { spawn: cp.spawn, call: McpClient.prototype.call, setTimeout, clearTimeout, setInterval, clearInterval }
+  const original = { spawn: cp.spawn, start: McpClient.prototype.start, call: McpClient.prototype.call, setTimeout, clearTimeout, setInterval, clearInterval }
   const children = [], relays = [], timers = new Set(), intervals = new Set(), cleanups = [], platformCalls = [], relaySystems = []
   let handler, sequence = 0
   globalThis.setTimeout = (fn, ms, ...args) => {
@@ -45,6 +45,7 @@ test('a clean background relay carries unfinished and deferred work into its fir
     children.push({ child, args, env: options.env }); return child
   }
   syncBuiltinESMExports()
+  McpClient.prototype.start = async function() {}
   McpClient.prototype.call = async (name, args) => {
     platformCalls.push({ name, args })
     if (name === 'bili_search') return { page: args.page || 1, has_more: true,
@@ -171,7 +172,7 @@ test('a clean background relay carries unfinished and deferred work into its fir
     for (const timer of timers) original.clearTimeout(timer)
     for (const timer of intervals) original.clearInterval(timer)
     Object.assign(globalThis, { setTimeout: original.setTimeout, clearTimeout: original.clearTimeout, setInterval: original.setInterval, clearInterval: original.clearInterval })
-    cp.spawn = original.spawn; McpClient.prototype.call = original.call; syncBuiltinESMExports()
+    cp.spawn = original.spawn; McpClient.prototype.start = original.start; McpClient.prototype.call = original.call; syncBuiltinESMExports()
     rmSync(root, { recursive: true, force: true })
   }
 })

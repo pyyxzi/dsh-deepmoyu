@@ -421,6 +421,14 @@ const LOG_BASE = [
   { eventId: 'event-unknown', at: '2026-10-27T09:00:02.000Z', type: 'future-fixture', text: 'fixture未知事件', raw: { answer: 42 } },
 ]
 const LOG_LATE = { eventId: 'event-after-unchanged', at: '2026-10-27T09:00:03.000Z', type: 'bg-progress', text: 'unchanged后新增进度', raw: { text: 'unchanged后新增进度' } }
+const VIDEO_HISTORY = { ok: true, date: new Date().toLocaleDateString('en-CA'), items: [
+  { bvid: 'BV14AHP6VExR', title: 'fixture延后处理的视频', author: 'fixture作者', source: '搜索：手工动画',
+    subtitleStatus: 'deferred', subtitleReason: '字幕服务暂时不可用', subtitleAt: '2026-11-23T10:02:00.000Z',
+    lastAction: '视频评论', lastActionAt: '2026-11-23T10:05:00.000Z', observations: [], url: 'https://www.bilibili.com/video/BV14AHP6VExR' },
+  { bvid: 'BV14AHP6VExS', title: 'fixture无字幕的视频', author: 'fixture作者2', source: '全站热门',
+    subtitleStatus: 'skipped', subtitleReason: '该视频没有字幕', subtitleAt: '2026-11-23T10:06:00.000Z',
+    lastAction: '', lastActionAt: '', observations: [], url: 'https://www.bilibili.com/video/BV14AHP6VExS' },
+] }
 const reviewFixture = (extra = {}) => ({ running: false, enabled: true, pending: 23, approved: 0, rejected: 0, remaining: 20, complete: false, model: 'fixture/reviewer', ...extra })
 if (SCENARIO === 'review-run') STATUS.learnReview = reviewFixture({ running: true, approved: 2, rejected: 1, remaining: 17 })
 if (SCENARIO === 'review-partial') STATUS.learnReview = reviewFixture({ approved: 2, rejected: 1, remaining: 17, lastError: '本批仍有 17 条未处理', lastFinishedAt: '2026-10-27T09:12:00.000Z', nextRetryAt: Date.now() + 180000 })
@@ -504,12 +512,17 @@ const io = {
     const request = init?.body ? JSON.parse(init.body) : {}
     const method = init?.method || 'GET'
     const key = method + ' ' + pathname
-    const known = new Set(['GET /status', 'GET /feiyu', 'GET /activity', 'POST /activity', 'GET /pet/log', 'GET /memory', 'POST /memory', 'GET /learn', 'POST /learn', 'POST /learn/review', 'GET /pv', 'POST /pv', 'POST /pv/session-new', 'GET /stickers', 'POST /stickers/collect', 'POST /stickers/forget', 'POST /stickers/upload', 'POST /stickers/approve', 'POST /stickers/reject', 'POST /pet/session-new', 'POST /pet/start', 'POST /pet/stop', 'POST /config', 'GET /diag', 'POST /mirror', 'POST /open', 'GET /update', 'POST /upgrade', 'POST /soul', 'GET /report', 'GET /cfg'])
+    const known = new Set(['GET /status', 'GET /feiyu', 'GET /activity', 'POST /activity', 'GET /pet/log', 'GET /video-history', 'GET /memory', 'POST /memory', 'GET /learn', 'POST /learn', 'POST /learn/review', 'GET /pv', 'POST /pv', 'POST /pv/session-new', 'GET /stickers', 'POST /stickers/collect', 'POST /stickers/forget', 'POST /stickers/upload', 'POST /stickers/approve', 'POST /stickers/reject', 'POST /pet/session-new', 'POST /pet/start', 'POST /pet/stop', 'POST /config', 'GET /diag', 'POST /mirror', 'POST /open', 'GET /update', 'POST /upgrade', 'POST /soul', 'GET /report', 'GET /cfg'])
     known.add('GET /send-review'); known.add('POST /send-review')
+    for (const route of ['GET /autonomy', 'GET /inbox', 'GET /journal', 'POST /journal/generate', 'POST /autonomy/tick']) known.add(route)
     if (!known.has(key)) { unknownRequests.push(key); return { ok: false, status: 404, json: async () => ({ ok: false, error: 'Unknown fixture route: ' + key }) } }
     if (videoDeferred?.key === key) { const held = videoDeferred; videoDeferred = null; return await held.promise }
     if (key === 'GET /pv' && videoHttpStatus !== 200) return { ok: false, status: videoHttpStatus, json: async () => ({ ok: false, error: 'fixture视频HTTP故障' }) }
-    if (pathname === '/send-review') {
+    if (pathname === '/autonomy') body = { ok: true, inbox: { pending: 0, attention: 0, counts: { sent: 0 } }, learning: { queued: 0, completed: 0, stalled: 0 }, stickerReview: { pending: 0, running: false } }
+    else if (pathname === '/inbox') body = { ok: true, items: [], total: 0, next_cursor: null }
+    else if (pathname === '/journal') body = { ok: true, day: parsed.searchParams.get('day'), text: '', evidenceCount: 0, reflectionCount: 0, finalizedRevision: -1 }
+    else if (pathname === '/autonomy/tick' || pathname === '/journal/generate') body = { ok: true }
+    else if (pathname === '/send-review') {
       if (method === 'POST') {
         sendReviewPosts.push(request)
         const row = SEND_REVIEW_ITEMS.find(item => item.id === request.id && item.state === 'pending' && item.hash === request.expectedHash)
@@ -552,7 +565,8 @@ const io = {
       logPollCount++
       if (logPollCount === 2 && parsed.searchParams.has('rev')) { logUnchangedCount++; body = { ok: true, unchanged: true } }
       else body = { ok: true, rev: logPollCount >= 3 ? 'log-2' : 'log-1', entries: logPollCount >= 3 ? [...LOG_BASE, LOG_LATE] : LOG_BASE }
-    } else if (pathname === '/pv/session-new') {
+    } else if (pathname === '/video-history') body = { ...VIDEO_HISTORY, date: parsed.searchParams.get('date') || VIDEO_HISTORY.date }
+    else if (pathname === '/pv/session-new') {
       videoSessionPosts.push(request)
       if (videoFailure === 2) return { ok: false, status: 503, json: async () => ({ ok: false, error: 'fixtureHTTP启动失败', sessionId: 'fixture-http-partial' }) }
       body = videoFailure === 1 ? { ok: false, error: 'fixture部分启动失败', sessionId: 'fixture-partial' }
@@ -903,8 +917,8 @@ const tick = () => new Promise((r) => setImmediate(r))
      * 退化成旧版条数上限、或把「同一条只回一次」的判重承诺弄丢，这里就红。 */
     ok('自动评论说明保留自主判断、无固定日上限和单视频判重',
       speechText.includes('无固定每日条数上限；是否评论由角色自主判断') && speechText.includes('同一个视频只评论一次'), '')
-    ok('评论回复说明保留自主判断、无固定上限和单条判重',
-      speechText.includes('无固定条数上限；是否回复由角色自主判断') && speechText.includes('同一条评论只回复一次'), '')
+    ok('评论回复说明保留逐条回复、无固定上限和单条判重',
+      speechText.includes('无固定条数上限；符合授权的评论逐条回复') && speechText.includes('同一条评论只回复一次'), '')
   }
 
   /* ⏱️ 互动页继续覆盖节奏、私信显隐和原有不限条数口径。 */
@@ -1060,6 +1074,17 @@ const tick = () => new Promise((r) => setImmediate(r))
   logFilter.props.onChange({ target: { value: 'fixture模型错误' } }); snap()
   ok('事件筛选只保留匹配日志', flat.filter((e) => 'data-bd-logrow' in e.props).length === 1 && all().includes('fixture模型错误'))
   logFilter.props.onChange({ target: { value: '' } }); snap()
+  await click('按视频'); snap(); await wait(60); snap()
+  const videoCards = flat.filter((e) => 'data-bd-video-history-card' in e.props)
+  const videoCardText = all()
+  ok('按视频回顾读取当天卡片并展示来源、字幕状态和原因', videoCards.length === 2
+    && paths.hits.some(url => /\/video-history\?date=/.test(url))
+    && videoCardText.includes('搜索：手工动画') && videoCardText.includes('稍后再试')
+    && videoCardText.includes('字幕服务暂时不可用') && videoCardText.includes('已跳过') && videoCardText.includes('该视频没有字幕'))
+  const actionMeta = flat.find(e => 'data-bd-video-history-meta' in e.props && textOf(e.children).includes('最后动作：视频评论'))
+  ok('视频卡片保留最后动作及时间，并能打开 B 站来源视频', Boolean(actionMeta)
+    && /最后动作：视频评论.*\d/.test(textOf(actionMeta.children))
+    && flat.some(e => e.tag === 'a' && e.props.href === 'https://www.bilibili.com/video/BV14AHP6VExR' && e.props.target === '_blank'))
   await click('实时动态'); snap()
   const activityText = all()
   if (SCENARIO === 'normal') {

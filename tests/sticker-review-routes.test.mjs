@@ -1,4 +1,6 @@
 import test from 'node:test'
+import { offlineMcpStarts } from './helpers/mcp-start.mjs'
+offlineMcpStarts(test)
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs'
@@ -6,6 +8,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { Readable } from 'node:stream'
+import { createVisionHost, pngFixture } from './helpers/vision-host.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'fish-sticker-review-routes-')), builtin = join(root, 'builtin')
 mkdirSync(builtin)
@@ -25,7 +28,8 @@ async function fixture(extra = {}) {
   mkdirSync(home, { recursive: true })
   writeFileSync(join(home, 'config.json'), JSON.stringify({ reportLevel: 'off', learnAutoReview: false,
     autoComment: true, autoDm: false, autoMoment: false, stickerReview: true,
-    stickerAutoSend: true, stickerSendProbability: 100, stickerSendCooldown: 0, ...extra }))
+    stickerAutoSend: true, stickerSendProbability: 100, stickerSendCooldown: 0,
+    stickerVisionModelId: 'fixture/vision', learningAutoCollect: false, journalEnabled: false, stickerAutoReview: false, inboxAutoReply: false, ...extra }))
   writeFileSync(join(home, 'state.json'), JSON.stringify({ tokensTotal: 777, unrelated: { kept: true } }))
   const cleanups = [], tools = new Map(), calls = []
   const agent = { id: 'fish-' + sequence, session: { header: { agentPreset: 'dafeiyu', cwd: dir } },
@@ -42,8 +46,9 @@ async function fixture(extra = {}) {
     calls.push(record)
     return name === 'bili_reply' ? { success: false, error: 'fixture send rejected; no network' } : {}
   }
+  const vision = createVisionHost()
   const ctx = { logger: { info() {} }, get: key => key === 'dshHomePath' ? (...parts) => join(dir, ...parts)
-    : key === 'agents' ? { list: () => [agent] } : undefined,
+    : key === 'agents' ? { list: () => [agent] } : key === 'llm' ? vision.llm : key === 'attachments' ? vision.attachments : undefined,
     tools: { register() { throw new Error('GLOBAL_TOOL_REGISTRATION_FORBIDDEN') } }, settings: { describe: () => [] }, on() { return () => {} },
     effect(fn) { const cleanup = fn(); if (typeof cleanup === 'function') cleanups.push(cleanup) },
     webServer: { register(route) { handler = route.handler; return { dispose() {} } } },
@@ -64,7 +69,7 @@ async function fixture(extra = {}) {
   const upload = (name, bytes = png, fields = {}) => post('/stickers/upload', { name, dataBase64: bytes.toString('base64'), ...fields })
   const pending = async () => (await request('/stickers?status=pending')).body.stickers
   const reply = args => tools.get('bili_reply').execute({ bvid: 'BV1234567890', text: '镜头停在倒影上的那几秒，光线变化特别清楚。', ...args }, { agent })
-  return { dir, home, agent, tools, calls, request, post, state, upload, pending, reply,
+  return { dir, home, agent, tools, calls, request, post, state, upload, pending, reply, vision,
     close() { for (const cleanup of cleanups.reverse()) { try { cleanup() } catch {} }; McpClient.prototype.call = originalCall } }
 }
 
@@ -79,6 +84,7 @@ test('manual gallery previews pending bytes explicitly and only hash-bound manua
   try {
     const added = await f.upload('待审图片', png, { stickerReview: false, description: '说明', tags: ['开心'] })
     assert.equal(added.status, 200); assert.equal(added.body.status, 'pending', 'request body cannot disable the configured gate')
+    assert.equal(f.vision.requests.length, 1); assert.deepEqual(f.vision.requests[0].bytes, png)
     assert.ok(!Object.hasOwn(added.body, 'file'))
     const gallery = (await f.request('/stickers')).body
     assert.equal(gallery.settings.stickerReview, true)
@@ -102,6 +108,8 @@ test('manual gallery previews pending bytes explicitly and only hash-bound manua
       assert.equal(f.calls.length, before, 'pending names and absolute paths never reach the sender')
     }
     await f.reply({})
+    assert.equal(f.calls.at(-1).pictureBytes, undefined, 'unlabeled legacy builtins are not randomly auto-selected')
+    await f.reply({ picture: '内置' })
     assert.deepEqual(f.calls.at(-1).pictureBytes, [webp])
     for (const body of [{ name: pending.name }, { name: pending.name, expectedHash: 'bad' }, []]) assert.equal((await f.post('/stickers/approve', body)).status, 400)
     assert.equal((await f.post('/stickers/approve', { name: pending.name, expectedHash: pending.hash }, { origin: 'https://outside.example.com' })).status, 403)
@@ -149,13 +157,13 @@ test('a send is bound to approved bytes when a same-name pending image replaces 
     assert.equal((await f.post('/config', { stickerReview: true })).body.config.stickerReview, true)
     assert.equal((await f.post('/stickers/forget', { name: '竞态图' })).body.ok, true)
     // Same-name upload is now pending; without the snapshot the old send would read these bytes.
-    const swapped = await f.upload('竞态图', gif)
+    const swapped = await f.upload('竞态图', pngFixture('replacement pending bytes'))
     assert.equal(swapped.body.status, 'pending')
     release()
     await sending
     const sent = f.calls.at(-1)
     assert.notEqual(sent.args.pictures[0], approvedPath)
-    assert.deepEqual(sent.pictureBytes[0], png, 'original approved bytes were sent, never the new pending GIF')
+    assert.deepEqual(sent.pictureBytes[0], png, 'original approved bytes were sent, never the new pending image')
     assert.equal((await f.pending()).length, 1)
   } finally {
     McpClient.prototype.call = originalCall
@@ -171,7 +179,7 @@ test('turning review off affects new additions only, and rejection releases pend
     assert.equal((await f.post('/config', { stickerReview: false })).body.config.stickerReview, false)
     assert.equal((await f.pending()).length, 1)
     assert.equal((await f.reply({ picture: pending.name })).sticker_unknown, true)
-    const full = await f.upload('库满时的新图', gif)
+    const full = await f.upload('库满时的新图', pngFixture('capacity probe'))
     assert.equal(full.status, 409); assert.equal(full.body.code, 'STICKER_CAPACITY')
     const rejected = await f.post('/stickers/reject', { name: pending.name, expectedHash: pending.hash })
     assert.equal(rejected.status, 200); assert.equal(rejected.body.rejected, pending.name)
@@ -227,7 +235,7 @@ test('ordinary config tools cannot change review, including mixed patches; forge
     assert.equal((await f.upload('设置关闭后新增', png, { stickerReview: true })).body.status, 'approved')
     assert.equal((await f.reply({ picture: recollected.collected })).sticker_unknown, true, 'disabling the gate never approves old pending entries')
     assert.equal((await f.post('/config', { stickerReview: true })).body.config.stickerReview, true)
-    assert.equal((await f.upload('设置重开后新增', gif, { stickerReview: false })).body.status, 'pending')
+    assert.equal((await f.upload('设置重开后新增', pngFixture('review enabled again'), { stickerReview: false })).body.status, 'pending')
     assert.deepEqual((await f.pending()).map(item => item.name), [recollected.collected, '设置重开后新增'])
     const ordinary = await config.execute({ patch: { focus: '普通配置仍可修改' } }, { agent: f.agent })
     assert.equal(ordinary.ok, true); assert.equal(ordinary.config.focus, '普通配置仍可修改')

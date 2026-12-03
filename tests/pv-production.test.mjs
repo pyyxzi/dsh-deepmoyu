@@ -260,6 +260,10 @@ test('authored jobs isolate repeated/concurrent outputs and retain every publica
     }
     assert.equal(a.productions().length, 3)
     assert.equal(a.status().productions.length, 3)
+      const lightweight = a.status({ details: false })
+      assert.equal(lightweight.running, a.status().running)
+      assert.equal(lightweight.stage, a.status().stage)
+      for (const key of ['productions', 'videos', 'failures', 'tail']) assert.equal(Object.hasOwn(lightweight, key), false)
     assert.equal(a.list().length, 1)
     assert.deepEqual(readFileSync(legacy), Buffer.alloc(1600, 41))
     assert.equal(a.productionFileOf('../escape'), '')

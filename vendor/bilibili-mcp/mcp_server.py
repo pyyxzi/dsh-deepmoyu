@@ -2072,6 +2072,139 @@ async def bili_send_message(receiver_uid: IdInput, text: str, msg_seqno: IdInput
     }, ensure_ascii=False)
 
 
+
+# Incremental inbox cursors carry only routing facts. They never authorize a send.
+# Bounded calls return all fetched rows and an exact continuation; num is a soft
+# batch target, never an instruction to silently discard the rest of an API page.
+def _inbox_cursor(value, kind):
+    if not value:
+        return {}
+    if not isinstance(value, str) or len(value) > 64000:
+        raise ValueError("Invalid inbox cursor")
+    data = json.loads(value)
+    if not isinstance(data, dict) or data.get("kind") != kind:
+        raise ValueError("Inbox cursor belongs to a different source")
+    return data
+
+
+def _cursor_text(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+
+
+def _more_comments(result, count, page):
+    meta = result.get("page") or {}
+    total = meta.get("count")
+    size = meta.get("size")
+    if total is not None and size:
+        return page * int(size) < int(total)
+    cursor = result.get("cursor") or {}
+    if "is_end" in cursor:
+        return not cursor["is_end"]
+    # Without a trustworthy total, one additional empty request proves the end.
+    return count > 0
+
+
+def _comment_item(row, *, kind, resource_id, me, bvid="", title="", thread_root="0"):
+    member = row.get("member") or {}
+    rpid = str(row.get("rpid_str") or row.get("rpid") or "0")
+    root = str(row.get("root") or thread_root or "0")
+    uid = str(member.get("mid") or "0")
+    target = {"kind": kind, "rpid": rpid, "root": root}
+    if kind == "opus":
+        target["opus_id"] = resource_id
+    else:
+        target.update({"bvid": bvid, "aid": resource_id})
+    text = str((row.get("content") or {}).get("message") or "")[:4000]
+    item = {"id": (f"opus:{resource_id}:{rpid}" if kind == "opus" else f"comment:{rpid}"),
+            "source": kind, "target": target, "rpid": rpid, "root": root,
+            "parent": str(row.get("parent") or "0"), "uid": uid,
+            "user": str(member.get("uname") or ""), "is_me": uid == str(me),
+            "said": text, "rcount": int(row.get("rcount") or 0),
+            "like": int(row.get("like") or 0), "time": int(row.get("ctime") or 0),
+            "time_str": ts_to_day(row.get("ctime") or 0), "days_ago": _days_ago(row.get("ctime") or 0)}
+    if kind == "opus":
+        item["opus_id"] = resource_id
+        item["how_to_reply"] = f"bili_reply_opus(opus_id='{resource_id}', rpid='{rpid}', root='{root}', text='…')"
+    else:
+        item.update({"aid": resource_id, "bvid": bvid, "title": title})
+        item["how_to_reply"] = f"bili_reply(bvid='{bvid}', rpid='{rpid}', root='{root}', text='…')"
+    return item
+
+
+async def _scan_inbox_comments(*, oid, resource, kind, resource_id, credential, me,
+                               cursor="", num=30, max_pages=3, bvid="", title=""):
+    state = _inbox_cursor(cursor, "comments") if cursor else {}
+    if state and (state.get("resource") != resource_id or state.get("channel") != kind):
+        raise ValueError("Comment cursor belongs to another resource")
+    tasks = state.get("tasks", [{"root": "0", "page": 1}])
+    if not isinstance(tasks, list) or len(tasks) > 2000:
+        raise ValueError("Invalid comment cursor tasks")
+    tasks = [{"root": normalize_id(t.get("root", "0")), "page": max(1, int(t.get("page", 1)))} for t in tasks]
+    items, found, errors = [], set(), []
+    calls = 0
+    budget = max(1, min(int(max_pages or 3), 10))
+    target_count = max(1, min(int(num or 30), 200))
+    while tasks and calls < budget and len(items) < target_count:
+        task = tasks.pop(0)
+        root, page = task["root"], task["page"]
+        try:
+            calls += 1
+            if root == "0":
+                result = await comment.get_comments(int(oid), resource, page, comment.OrderType.TIME, credential=credential)
+            else:
+                result = await comment.Comment(int(oid), resource, int(root), credential=credential).get_sub_comments(page_index=page, page_size=20)
+            if not isinstance(result, dict):
+                raise ValueError("Malformed comment page")
+        except Exception as error:
+            tasks.insert(0, task)
+            errors.append({"root": root, "page": page, "code": "fetch_failed", "error": str(error)[:200]})
+            break
+        rows = [row for row in result.get("replies") or [] if isinstance(row, dict)]
+        for row in rows:
+            item = _comment_item(row, kind=kind, resource_id=resource_id, me=me,
+                                 bvid=bvid, title=title, thread_root=root)
+            if item["id"] not in found:
+                found.add(item["id"])
+                items.append(item)
+            # Query full child pages, not just the two or three previews in a root.
+            if root == "0" and int(row.get("rcount") or 0) > 0:
+                child = {"root": item["rpid"], "page": 1}
+                if child not in tasks:
+                    tasks.append(child)
+        if _more_comments(result, len(rows), page):
+            tasks.append({"root": root, "page": page + 1})
+    next_cursor = _cursor_text({"kind": "comments", "channel": kind, "resource": resource_id, "tasks": tasks}) if tasks else ""
+    return {"items": items, "count": len(items), "has_more": bool(tasks), "next_cursor": next_cursor,
+            "pages_read": calls, "complete": not tasks, "partial_errors": errors}
+
+
+def _dm_media(message):
+    try:
+        payload = message.get("content") or {}
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    kind = int(message.get("msg_type") or 0)
+    if kind == 1:
+        return []
+    # Keep type and a readable label; do not persist signed URLs or arbitrary payloads.
+    return [{"kind": {2: "image", 7: "share", 6: "sticker"}.get(kind, "attachment"),
+             "label": str(payload.get("title") or payload.get("desc") or "对方发送了附件")[:200]}]
+
+
+async def _dm_session_page(credential, begin_ts=0):
+    if not begin_ts:
+        return await session.get_sessions(credential=credential, session_type=1)
+    # SDK 17.4 exposes only the first page helper. Use its same declared endpoint
+    # and transport for begin_ts continuation (microseconds, not wall-clock seconds).
+    return await session.Api(**session.API["session"]["get"], credential=credential).update_params(
+        session_type=1, group_fold=1, unfollow_fold=0, sort_rule=2, build=0,
+        mobi_app="web", begin_ts=int(begin_ts)).result
+
+
 # ========== Tool 21.1: 私信会话列表（收件箱） ==========
 
 # 昵称缓存：`get_sessions` 只给 UID 不给名字，得再摸一次用户信息。
@@ -2111,13 +2244,13 @@ def _dm_text_of(msg: dict) -> str:
         try:
             obj = json.loads(raw or "{}")
         except (TypeError, ValueError):
-            return str(raw or "")[:300]
+            return str(raw or "")[:4000]
     if not isinstance(obj, dict):
-        return str(obj)[:300]
+        return str(obj)[:4000]
     for key in ("content", "text", "title", "desc"):
         v = obj.get(key)
         if isinstance(v, str) and v.strip():
-            return v.strip()[:300]
+            return v.strip()[:4000]
     return ""
 
 
@@ -2131,133 +2264,123 @@ def _ts_to_str(ts) -> str:
 
 
 @tool()
-async def bili_dm_list(num: int = 10) -> str:
-    """
-    看B站私信收件箱：谁给我发了私信、说了什么（只看「对方说的最后一句」）
+async def bili_dm_list(num: int = 30, cursor: str = "", max_pages: int = 3) -> str:
+    """Read incoming human conversations, retaining media and an exact page cursor.
 
-    Args:
-        num: 最多返回几条（默认 10）
-
-    Returns:
-        会话列表（含 msg_seqno —— 回完要靠它判重，别回第二遍）
+    num is a soft batch target; an API page is never truncated. Continue with
+    next_cursor until has_more=false. Empty/own/system messages are not replies.
     """
     cred = get_cred()
     try:
-        result = await session.get_sessions(credential=cred, session_type=1)
-    except Exception as e:
-        return json.dumps({"error": str(e)}, ensure_ascii=False)
+        state = _inbox_cursor(cursor, "dm")
+        begin = int(state.get("begin_ts") or 0)
+    except (TypeError, ValueError) as error:
+        return json.dumps({"error": str(error), "invalid_cursor": True}, ensure_ascii=False)
+    out, seen, errors = [], set(), []
+    has_more, calls = True, 0
+    while has_more and calls < max(1, min(int(max_pages or 3), 10)) and len(out) < max(1, min(int(num or 30), 200)):
+        try:
+            result = await _dm_session_page(cred, begin)
+            sessions = result.get("session_list")
+            if not isinstance(sessions, list):
+                raise ValueError("Private-message page omitted session_list")
+        except Exception as error:
+            errors.append({"code": "fetch_failed", "error": str(error)[:200]})
+            break
+        calls += 1
+        for row in sessions:
+            if not isinstance(row, dict) or row.get("session_type") != 1 or row.get("system_msg_type") or row.get("account_info"):
+                continue
+            last = row.get("last_msg") or {}
+            if last.get("notify_code") or last.get("account_info") or int(last.get("msg_type") or 0) in (0, 10, 18):
+                continue
+            talker, sender = str(row.get("talker_id") or "0"), str(last.get("sender_uid") or "0")
+            if talker == "0" or sender != talker:
+                continue
+            seq = str(last.get("msg_seqno") or "0")
+            key = f"dm:{talker}:{seq}"
+            if key in seen:
+                continue
+            seen.add(key)
+            media = _dm_media(last)
+            out.append({"id": key, "source": "dm", "target": {"kind": "dm", "uid": talker, "msg_seqno": seq},
+                        "uid": talker, "name": await _dm_nickname(int(talker), cred),
+                        "said": _dm_text_of(last) or (media[0]["label"] if media else ""),
+                        "msg_seqno": seq, "msg_type": int(last.get("msg_type") or 0), "media": media,
+                        "requires_context": True, "time": int(last.get("timestamp") or 0),
+                        "time_str": _ts_to_str(last.get("timestamp") or 0), "days_ago": _days_ago(last.get("timestamp") or 0),
+                        "unread": int(row.get("unread_count") or 0), "is_follow": bool(row.get("is_follow"))})
+        has_more = bool(result.get("has_more"))
+        if has_more:
+            stamps = [int(row.get("session_ts") or 0) for row in sessions if isinstance(row, dict) and int(row.get("session_ts") or 0) > 0]
+            next_begin = min(stamps) if stamps else 0
+            if not next_begin or next_begin == begin:
+                errors.append({"code": "cursor_stalled", "error": "平台仍有下一页，但缺少可推进的 session_ts"})
+                break
+            begin = next_begin
+    return json.dumps({"count": len(out), "items": out, "has_more": has_more,
+                       "next_cursor": _cursor_text({"kind": "dm", "begin_ts": str(begin)}) if has_more else "",
+                       "pages_read": calls, "partial_errors": errors, "complete": not has_more,
+                       **({"error": errors[0]["error"]} if errors and not calls else {}),
+                       "hint": "有效真人来信全部进入待回队列；图片和分享先读取往来理解。has_more=true 时继续 next_cursor，不把这一批当成全部收件箱。"}, ensure_ascii=False)
 
-    sessions = result.get("session_list") if isinstance(result, dict) else None
-    if not isinstance(sessions, list):
-        return json.dumps(stringify_ids(result), ensure_ascii=False)
-
-    out = []
-    for s in sessions:
-        if not isinstance(s, dict):
-            continue
-        # 系统号（社区中心 / 登录通知 / 客服）不是「人」⇒ 一律不看：
-        #   · session_type 不是 1 的不是私聊
-        #   · 带 account_info / system_msg_type / notify_code 的是官方号
-        #   · msg_type 不是 1 的（10=系统通知，2=图片，7=分享）也别当聊天
-        if s.get("session_type") != 1:
-            continue
-        if s.get("system_msg_type") or s.get("account_info"):
-            continue
-        last = s.get("last_msg") or {}
-        if last.get("notify_code") or last.get("account_info"):
-            continue
-        if last.get("msg_type") != 1:
-            continue
-        talker = int(s.get("talker_id") or 0)
-        sender = int(last.get("sender_uid") or 0)
-        # ⭐ 只报「**对方最后说的那一句**」：最后一条是我们自己发的 ⇒ 已经回过了，不该再上榜。
-        #    这也顺带成了一道天然判重（回完它就自动从列表里消失）。
-        if not talker or sender != talker:
-            continue
-        seqno = int(last.get("msg_seqno") or 0)
-        ts = int(last.get("timestamp") or 0)
-        out.append({
-            "uid": str(talker),                                   # 回他用 bili_send_message(receiver_uid=uid)
-            "name": await _dm_nickname(talker, cred),
-            "said": _dm_text_of(last),                       # 对方说的话 ← 要回的就是这个
-            "msg_seqno": str(seqno),                              # ⭐ 判重靠它：这个 seqno 回过了就别再回
-            "time": ts,
-            "time_str": _ts_to_str(ts),
-            "days_ago": _days_ago(ts),
-            "unread": int(s.get("unread_count") or 0),
-            "is_follow": bool(s.get("is_follow")),
-        })
-
-    # 新的排前面
-    out.sort(key=lambda x: x["time"], reverse=True)
-    out = out[:max(1, min(int(num or 10), 50))]
-    return json.dumps({
-        "count": len(out),
-        "items": out,
-        "hint": ("count=0 表示最近没有「对方说最后一句」的私信（正常结果，不是失败）" if not out else
-                 "回一条：bili_send_message(receiver_uid=items[i].uid, text='…')。"
-                 "每条都带 msg_seqno —— 那是判重的钥匙，回完记下来，同一个 seqno 别回两遍。"),
-    }, ensure_ascii=False)
 
 
 # ========== Tool 21.2: 某个人的私信往来 ==========
 
 @tool()
-async def bili_dm_thread(talker_id: IdInput, num: int = 20) -> str:
-    """
-    看和某个人的私信往来（最近约三十条，给判断上下文用）
-
-    Args:
-        talker_id: 对方 UID（从 bili_dm_list 的 items[].uid 拿）
-        num: 最多返回几条（默认 20）
-
-    Returns:
-        消息列表（is_me=true 是我们自己说的）
-    """
+async def bili_dm_thread(talker_id: IdInput, num: int = 30, cursor: str = "", max_pages: int = 3) -> str:
+    """Read conversation pages including images/shares; continue with next_cursor."""
     try:
         talker_id = normalize_id(talker_id, allow_zero=False)
-    except (TypeError, ValueError) as e:
-        return json.dumps({"error": str(e), "invalid_id": True}, ensure_ascii=False)
+        state = _inbox_cursor(cursor, "dm-thread")
+        if state and state.get("uid") != talker_id:
+            raise ValueError("Private-message cursor belongs to another conversation")
+        begin = int(state.get("begin_seqno") or 0)
+    except (TypeError, ValueError) as error:
+        return json.dumps({"error": str(error), "invalid_cursor": True}, ensure_ascii=False)
     cred = get_cred()
-    try:
-        me = (await user.get_self_info(credential=cred) or {}).get("mid") or 0
-    except Exception:
-        me = 0
-    try:
-        result = await session.fetch_session_msgs(
-            talker_id=int(talker_id), credential=cred, session_type=1,
-        )
-    except Exception as e:
-        return json.dumps({"error": str(e)}, ensure_ascii=False)
+    me = await _self_mid(cred)
+    out, keys, errors = [], set(), []
+    has_more, calls = True, 0
+    while has_more and calls < max(1, min(int(max_pages or 3), 10)) and len(out) < max(1, min(int(num or 30), 200)):
+        try:
+            result = await session.fetch_session_msgs(talker_id=int(talker_id), credential=cred, session_type=1, begin_seqno=begin)
+            rows = result.get("messages")
+            if not isinstance(rows, list):
+                raise ValueError("Conversation page omitted messages")
+        except Exception as error:
+            errors.append({"code": "fetch_failed", "error": str(error)[:200]})
+            break
+        calls += 1
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sender, seq = str(row.get("sender_uid") or "0"), str(row.get("msg_seqno") or "0")
+            if seq in keys or row.get("notify_code") or row.get("account_info") or int(row.get("msg_type") or 0) in (0, 10, 18):
+                continue
+            keys.add(seq)
+            media = _dm_media(row)
+            out.append({"id": f"dm:{talker_id}:{seq}", "source": "dm", "target": {"kind": "dm", "uid": talker_id, "msg_seqno": seq},
+                        "uid": talker_id, "is_me": sender == str(me), "sender_uid": sender,
+                        "text": _dm_text_of(row) or (media[0]["label"] if media else ""), "media": media,
+                        "msg_type": int(row.get("msg_type") or 0), "msg_seqno": seq,
+                        "time": int(row.get("timestamp") or 0), "time_str": _ts_to_str(row.get("timestamp") or 0)})
+        has_more = bool(result.get("has_more"))
+        if has_more:
+            seqs = [int(row.get("msg_seqno") or 0) for row in rows if int(row.get("msg_seqno") or 0) > 0]
+            next_begin = min(seqs) if seqs else 0
+            if not next_begin or next_begin == begin:
+                errors.append({"code": "cursor_stalled", "error": "会话下一页缺少可推进的 msg_seqno"})
+                break
+            begin = next_begin
+    out.sort(key=lambda row: (row["time"], int(row["msg_seqno"])))
+    return json.dumps({"talker_id": talker_id, "name": await _dm_nickname(int(talker_id), cred), "count": len(out), "items": out,
+                       "has_more": has_more, "next_cursor": _cursor_text({"kind": "dm-thread", "uid": talker_id, "begin_seqno": str(begin)}) if has_more else "",
+                       "partial_errors": errors, "pages_read": calls,
+                       **({"error": errors[0]["error"]} if errors and not calls else {}),
+                       "hint": "按时间从早到晚；is_me=true 是自己发送的，只作上下文。图片/分享是真人消息，不能当空信丢弃。"}, ensure_ascii=False)
 
-    msgs = result.get("messages") if isinstance(result, dict) else None
-    if not isinstance(msgs, list):
-        return json.dumps(stringify_ids(result), ensure_ascii=False)
-
-    out = []
-    for m in msgs:
-        if not isinstance(m, dict):
-            continue
-        sender = int(m.get("sender_uid") or 0)
-        ts = int(m.get("timestamp") or 0)
-        out.append({
-            "is_me": bool(me) and sender == int(me),
-            "sender_uid": str(sender),
-            "text": _dm_text_of(m),
-            "msg_type": int(m.get("msg_type") or 0),
-            "msg_seqno": str(m.get("msg_seqno") or "0"),
-            "time": ts,
-            "time_str": _ts_to_str(ts),
-        })
-    out.sort(key=lambda x: x["time"])
-    out = out[-max(1, min(int(num or 20), 50)):]
-    return json.dumps({
-        "talker_id": talker_id,
-        "name": await _dm_nickname(int(talker_id), cred),
-        "count": len(out),
-        "items": out,
-        "hint": "按时间从早到晚；is_me=true 的那几条是我们自己说的，别把它们当成对方的话来回复。",
-    }, ensure_ascii=False)
 
 
 # ========== Tool 22: 未读消息 ==========
@@ -2281,80 +2404,76 @@ async def bili_unread_messages() -> str:
 # ========== Tool 23: 最近收到的回复 ==========
 
 @tool()
-async def bili_received_replies() -> str:
-    """
-    获取最近收到的评论回复通知
-
-    Returns:
-        回复列表（含 count / items；count=0 就是"最近没人回你"，不是工具坏了）
-    """
+async def bili_received_replies(num: int = 30, cursor: str = "", max_pages: int = 3) -> str:
+    """Read reply notifications with lossless target IDs and resumable pagination."""
+    import re
     cred = get_cred()
     try:
-        result = stringify_ids(await session.get_replies(credential=cred))
-    except Exception as e:
-        return json.dumps({"error": str(e)}, ensure_ascii=False)
-    # ⚠️ SDK 原样返回的是 `{cursor, items, last_view_at}` —— **没有 count 字段**，
-    #    模型看到 items:[] 里没东西会怀疑"是不是没查成"。这里补一个显式 count，
-    #    并把每条拍平成模型好读的形状（原结构嵌太深，读完要多花几百 token）。
-    items = result.get("items") if isinstance(result, dict) else None
-    if not isinstance(items, list):
-        return json.dumps(stringify_ids(result), ensure_ascii=False)
+        state = _inbox_cursor(cursor, "received")
+    except (TypeError, ValueError) as error:
+        return json.dumps({"error": str(error), "invalid_cursor": True}, ensure_ascii=False)
+    flat, seen, errors = [], set(), []
+    has_more, calls, last_view = True, 0, 0
+    while has_more and calls < max(1, min(int(max_pages or 3), 10)) and len(flat) < max(1, min(int(num or 30), 200)):
+        try:
+            kwargs = {"credential": cred}
+            if state.get("id"):
+                kwargs.update(last_reply_id=int(state["id"]), reply_time=int(state.get("time") or 0))
+            result = stringify_ids(await session.get_replies(**kwargs))
+            rows = result.get("items")
+            if not isinstance(rows, list):
+                raise ValueError("Reply-notification page omitted items")
+        except Exception as error:
+            errors.append({"code": "fetch_failed", "error": str(error)[:200]})
+            break
+        calls += 1
+        last_view = result.get("last_view_at", last_view)
+        for notice in rows:
+            item, who = notice.get("item") or {}, notice.get("user") or {}
+            uri = str(item.get("uri") or "")
+            match_bv = re.search(r"BV[0-9A-Za-z]{10}", uri)
+            match_opus = re.search(r"(?:/opus/|t\.bilibili\.com/)(\d+)", uri)
+            bvid = match_bv.group(0) if match_bv else ""
+            opus_id = match_opus.group(1) if match_opus else ""
+            aid = str(item.get("subject_id") or "0")
+            if not bvid and not opus_id and item.get("business") != "动态" and aid != "0":
+                try:
+                    bvid = video.Video(aid=int(aid), credential=cred).get_bvid()
+                except Exception:
+                    pass
+            root, rpid = str(item.get("root_id") or "0"), str(item.get("source_id") or item.get("root_id") or "0")
+            target = {"kind": "opus" if opus_id else "video", "rpid": rpid, "root": root,
+                      **({"opus_id": opus_id} if opus_id else {"bvid": bvid, "aid": aid})}
+            key = f"opus:{opus_id}:{rpid}" if opus_id else f"comment:{rpid}"
+            if key in seen:
+                continue
+            seen.add(key)
+            t = int(notice.get("reply_time") or notice.get("ctime") or 0)
+            row = {"id": key, "source": "received", "target": target, "root_rpid": root, "reply_rpid": rpid,
+                   "oid": aid, "bvid": bvid, "opus_id": opus_id, "uid": str(who.get("mid") or "0"),
+                   "user": str(who.get("nickname") or ""), "said": str(item.get("source_content") or "")[:4000],
+                   "my_comment": str(item.get("title") or "")[:1000], "title": str(item.get("detail_title") or ""),
+                   "time": t, "time_str": ts_to_day(t), "days_ago": _days_ago(t), "requires_context": not bool(bvid or opus_id)}
+            if opus_id:
+                row["how_to_reply"] = f"bili_reply_opus(opus_id='{opus_id}', rpid='{rpid}', root='{root}', text='…')"
+            elif bvid:
+                row["how_to_reply"] = f"bili_reply(bvid='{bvid}', rpid='{rpid}', root='{root}', text='…')"
+            flat.append(row)
+        platform_cursor = result.get("cursor") or {}
+        has_more = bool(rows) and not bool(platform_cursor.get("is_end", False))
+        if has_more:
+            end = rows[-1]
+            next_state = {"kind": "received", "id": str(platform_cursor.get("id") or end.get("id") or "0"),
+                          "time": int(platform_cursor.get("time") or end.get("reply_time") or 0)}
+            if next_state["id"] == "0" or next_state == state:
+                errors.append({"code": "cursor_stalled", "error": "回复通知游标不能前进"})
+                break
+            state = next_state
+    return json.dumps({"count": len(flat), "items": flat, "last_view_at": last_view, "has_more": has_more,
+                       "next_cursor": _cursor_text(state) if has_more else "", "pages_read": calls, "partial_errors": errors,
+                       **({"error": errors[0]["error"]} if errors and not calls else {}),
+                       "hint": "有效回复全部进入待办；按 target.kind 使用视频或动态回复工具。next_cursor 保存下一页，缺失目标进入待处理而不是假装已回复。"}, ensure_ascii=False)
 
-    # ⭐⭐ 2026-10-20 真机抓回来的形状（此前所有字段名都猜错了，导致「count=4 但每条全空」
-    #    —— 她看到了"4 条回复"，却读不到一个字，自然一条也回不了 ✗）。真实结构是三层：
-    #      { id, user:{mid,nickname}, counts, is_multi, reply_time,
-    #        item:{ subject_id(视频aid), root_id(她那层主评论 rpid), source_id(对方这条 rpid),
-    #               target_id, type:"reply", business:"评论",
-    #               title(她自己那条评论原文), source_content(对方说了啥 ← 最关键),
-    #               root_reply_content, target_reply_content, uri("https://www.bilibili.com/video/BVxxxx") } }
-    #    ⚠️ 没有 uname / message / bvid / ctime / rpid 这些名字，全在 item 里。
-    flat = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        user = it.get("user") or {}
-        item = it.get("item") or {}
-        uri = item.get("uri") or ""
-        bvid = uri.rsplit("/", 1)[-1].split("?")[0] if "/video/" in uri else ""
-        if not bvid:
-            # 老通知可能只带 native_uri（bilibili://video/<aid>?comment_root_id=…）
-            nat = item.get("native_uri") or ""
-            if "comment_root_id=" in nat:
-                bvid = ""
-        t = it.get("reply_time") or it.get("ctime") or 0
-        root_id = item.get("root_id") or "0"
-        source_id = item.get("source_id") or "0"
-        flat.append({
-            # ── 回复要用到的两个 id（缺一样都发不出去）
-            "root_rpid": root_id,      # 她那层主评论：bili_reply 的 root
-            "reply_rpid": source_id,   # 对方这条：bili_reply 的 rpid(parent)
-            "oid": item.get("subject_id") or "0",
-            "bvid": bvid,
-            # ── 谁说了什么
-            "user": user.get("nickname") or "",
-            "uid": user.get("mid") or "0",
-            "said": (item.get("source_content") or "").strip()[:300],   # 对方说的话 ← 回他就是要回这个
-            "my_comment": (item.get("title") or "").strip()[:200],      # 被回的那条（她自己的）
-            "title": (item.get("detail_title") or "").strip(),          # 视频标题（老接口常空）
-            "time": t,
-            "time_str": ts_to_day(t),
-            "days_ago": _days_ago(t),
-        })
-    for f in flat:
-        if f["said"]:
-            f["how_to_reply"] = (
-                f"bili_reply(bvid='{f['bvid']}', rpid='{f['reply_rpid']}', root='{f['root_rpid']}', text='…')"
-                if f["reply_rpid"] not in ("", "0") else
-                f"bili_reply(bvid='{f['bvid']}', rpid='{f['root_rpid']}', text='…')"
-            )
-    return json.dumps({
-        "count": len(flat),
-        "items": flat,
-        "last_view_at": result.get("last_view_at", 0),
-        # ⭐ 空列表 ≠ 出错：明写一句，省得模型为一封"没人回"的通知反复重试
-        "hint": ("count=0 表示最近没人回复你的评论（正常结果，不是失败）" if not flat else
-                 "每条都给了 how_to_reply：照抄那段、只换 text 就能回给他（root 是她那层主评论，rpid 是对方这条）"),
-    }, ensure_ascii=False)
 
 
 # ========== Tool 24: 最近收到的@和点赞 ==========
@@ -2520,70 +2639,19 @@ async def _opus_comment_target(dynamic_id, cred) -> dict:
 
 
 @tool()
-async def bili_opus_comments(opus_id: IdInput, num: int = 10) -> str:
-    """
-    看一条动态（opus）下面有什么评论
-
-    Args:
-        opus_id: 动态 id（就是 `bilibili.com/opus/<这串数字>` 里那串，或 bili_my_notices 的 opus_id）。
-                 ⚠️ 它是 19 位大数，**请当字符串原样传**（传 number 在 JS 那侧会掉精度，末几位变 0）
-        num: 取几条（默认 10，最多 30）
-
-    Returns:
-        评论列表（含 rpid / 谁说的 / 说了什么）；count=0 是"这条动态还没人评论"
-    """
+async def bili_opus_comments(opus_id: IdInput, num: int = 30, cursor: str = "", max_pages: int = 3) -> str:
+    """Read chronological root and nested comments. Continue next_cursor until complete."""
     try:
         oid_str = normalize_id(opus_id, allow_zero=False)
-    except (TypeError, ValueError) as e:
-        return json.dumps({"error": str(e), "invalid_id": True}, ensure_ascii=False)
-    cred = get_cred()
-    try:
-        tgt = await _opus_comment_target(oid_str, cred)
-    except Exception as e:
-        return json.dumps({"error": f"取不到这条动态的评论区：{e}"}, ensure_ascii=False)
-    try:
-        r = await comment.get_comments(oid=tgt["oid"], type_=tgt["resource"], credential=cred)
-    except Exception as e:
-        return json.dumps({"error": str(e)}, ensure_ascii=False)
+        cred = get_cred()
+        target = await _opus_comment_target(oid_str, cred)
+        result = await _scan_inbox_comments(oid=target["oid"], resource=target["resource"], kind="opus", resource_id=oid_str,
+                                            credential=cred, me=await _self_mid(cred), cursor=cursor, num=num, max_pages=max_pages)
+        return json.dumps({**result, "opus_id": oid_str, "opus_id_is_string": True,
+                           "hint": "使用 bili_reply_opus；包含楼中楼，全部页读完前 has_more=true。num 为软批量，不截断已读取的页。"}, ensure_ascii=False)
+    except Exception as error:
+        return json.dumps({"error": str(error)[:200]}, ensure_ascii=False)
 
-    me = await _self_mid(cred)
-    r = stringify_ids(r)
-    reps = [x for x in (r.get("replies") or []) if isinstance(x, dict)]
-    reps = reps[: max(1, min(int(num or 10), 30))]
-    items = []
-    for x in reps:
-        mem = x.get("member") or {}
-        mid = int(mem.get("mid") or 0)
-        t = x.get("ctime") or 0
-        items.append({
-            "rpid": x.get("rpid_str") or x.get("rpid") or "0",
-            "root": x.get("root") or "0",       # 0 = 直接评在这条动态下面
-            "parent": x.get("parent") or "0",
-            "is_me": mid == me,
-            "uid": str(mid),
-            "user": mem.get("uname") or "",
-            "said": str((x.get("content") or {}).get("message") or "").strip()[:300],
-            "rcount": x.get("rcount") or 0,    # 这条下面还有几条回复
-            "like": x.get("like") or 0,
-            "time": t,
-            "time_str": ts_to_day(t),
-            "days_ago": _days_ago(t),
-        })
-    for it in items:
-        if not it["is_me"]:
-            # 动态评论没有 bvid：要靠 bili_reply_opus(opus_id, rpid, root, text)
-            # ⚠️ opus_id 用带引号的字符串写进提示，免得模型照着抄成 number 又掉精度
-            it["how_to_reply"] = f"bili_reply_opus(opus_id='{oid_str}', rpid='{it['rpid']}', root='{it['root']}', text='…')"
-    return json.dumps({
-        # ⭐ 回字符串：宿主是 JS，number 会在 1e18 这一档直接掉精度（末几位变 0）
-        "opus_id": oid_str,
-        "opus_id_is_string": True,
-        "count": len(items),
-        "items": items,
-        "hint": ("这条动态下面还没有评论（正常结果）" if not items else
-                 "动态没有 BV 号，别用 bili_reply —— 用 how_to_reply 里那只 bili_reply_opus"
-                 "（opus_id 一定要原样带引号传字符串，别转成数字）"),
-    }, ensure_ascii=False)
 
 
 @tool()
@@ -2681,153 +2749,122 @@ async def bili_reply_opus(opus_id: IdInput, text: str, rpid: IdInput = "0", root
 
 
 @tool()
-async def bili_my_dynamics(num: int = 10) -> str:
-    """
-    看我自己发过的动态（opus）—— 每条带 opus_id、有多少条评论、多少赞
-
-    Args:
-        num: 看几条（默认 10，最多 30）
-
-    Returns:
-        动态列表。⭐ 想知道"我发的动态下面有没有人说话"，就先用这只拿到 opus_id 和 comments 数，
-        再对 comments > 0 的那些调 bili_opus_comments(opus_id)
-    """
+async def bili_my_dynamics(num: int = 30, cursor: str = "", max_pages: int = 3) -> str:
+    """Read own dynamic pages; older posts remain reachable through next_cursor."""
     cred = get_cred()
     try:
+        state = _inbox_cursor(cursor, "dynamics")
+        offset = str(state.get("offset") or "")
         me = await _self_mid(cred)
         if not me:
-            return json.dumps({"error": "拿不到自己的 UID（登录态可能过期了）"}, ensure_ascii=False)
-        r = await user.User(me, credential=cred).get_dynamics_new()
-    except Exception as e:
-        return json.dumps({"error": f"取不到我的动态列表：{e}"}, ensure_ascii=False)
+            raise ValueError("拿不到自己的 UID，登录态可能过期")
+        owner = user.User(me, credential=cred)
+    except Exception as error:
+        return json.dumps({"error": str(error)[:200]}, ensure_ascii=False)
+    items, errors, seen = [], [], set()
+    has_more, calls = True, 0
+    while has_more and calls < max(1, min(int(max_pages or 3), 10)) and len(items) < max(1, min(int(num or 30), 200)):
+        try:
+            result = await owner.get_dynamics_new(offset=offset)
+            rows = result.get("items")
+            if not isinstance(rows, list):
+                raise ValueError("Dynamic page omitted items")
+        except Exception as error:
+            errors.append({"code": "fetch_failed", "error": str(error)[:200]})
+            break
+        calls += 1
+        for row in rows:
+            opus_id = str(row.get("id_str") or "")
+            if not opus_id or opus_id in seen:
+                continue
+            seen.add(opus_id)
+            mods = row.get("modules") or {}
+            md, stat = mods.get("module_dynamic") or {}, mods.get("module_stat") or {}
+            summ = (((md.get("major") or {}).get("opus") or {}).get("summary") or {})
+            text = str(summ.get("text") or (md.get("desc") or {}).get("text") or "")
+            t = int((mods.get("module_author") or {}).get("pub_ts") or 0)
+            count = int((stat.get("comment") or {}).get("count") or 0)
+            items.append({"opus_id": opus_id, "type": row.get("type") or "", "comments": count,
+                          "likes": int((stat.get("like") or {}).get("count") or 0), "text": text[:1000], "time": t,
+                          "time_str": ts_to_day(t), "days_ago": _days_ago(t), "has_comments": count > 0,
+                          "how_to_read": f"bili_opus_comments(opus_id='{opus_id}')"})
+        next_offset = str(result.get("offset") or result.get("next_offset") or "")
+        has_more = bool(result.get("has_more", bool(next_offset and rows)))
+        if has_more and (not next_offset or next_offset == offset):
+            errors.append({"code": "cursor_stalled", "error": "动态下一页游标不能前进"})
+            break
+        offset = next_offset
+    return json.dumps({"count": len(items), "items": items, "has_more": has_more,
+                       "next_cursor": _cursor_text({"kind": "dynamics", "offset": offset}) if has_more else "",
+                       "pages_read": calls, "partial_errors": errors,
+                       **({"error": errors[0]["error"]} if errors and not calls else {}),
+                       "hint": "动态评论使用 bili_opus_comments。包含旧动态的分页，不以最近几条作为全部动态。"}, ensure_ascii=False)
 
-    items = []
-    for it in (r.get("items") or [])[: max(1, min(int(num or 10), 30))]:
-        if not isinstance(it, dict):
-            continue
-        mods = it.get("modules") or {}
-        md = mods.get("module_dynamic") or {}
-        opus = ((md.get("major") or {}).get("opus") or {})
-        summ = opus.get("summary") or {}
-        desc = md.get("desc") or {}
-        stat = mods.get("module_stat") or {}
-        basic = it.get("basic") or {}
-        # 正文可能放在两处：图文动态在 major.opus.summary.text，纯文字在 desc.text
-        text = (summ.get("text") or desc.get("text") or "").strip()
-        t = int((mods.get("module_author") or {}).get("pub_ts") or 0)
-        cmt = (stat.get("comment") or {}).get("count")
-        items.append({
-            # ⭐ 一律字符串：opus_id 是 19 位大数，宿主（JS）number 在 1e18 这一档
-            #    只能精确到 16 位 ⇒ 末几位被抹平成 0，再拿去查评论就是"没这条动态"。
-            "opus_id": str(it.get("id_str") or "").strip(),
-            "type": it.get("type") or "",
-            "comments": int(cmt or 0),
-            "likes": int(((stat.get("like") or {}).get("count")) or 0),
-            "text": text[:160],
-            "time": t,
-            "time_str": ts_to_day(t),
-            "days_ago": _days_ago(t),
-            # 已经有人说话的动态才是该看的
-            "has_comments": int(cmt or 0) > 0,
-            # ⚠️ comment_id_str 是评论接口要的 oid，跟 opus_id 不是一回事（2026-10-20 踩过 -404）
-            "_oid_hint": str(basic.get("comment_id_str") or ""),
-        })
-    for it in items:
-        it.pop("_oid_hint", None)
-        if it["has_comments"]:
-            # 提示里带引号：模型照抄成 number 就会掉精度
-            it["how_to_read"] = f"bili_opus_comments(opus_id='{it['opus_id']}')"
-    return json.dumps({
-        "count": len(items),
-        "items": items,
-        "hint": ("我还没发过动态（正常结果）" if not items else
-                 "动态没有 BV 号：看评论用 bili_opus_comments、回评论用 bili_reply_opus，都别用 bili_reply"),
-    }, ensure_ascii=False)
 
 
 # ========== Tool 26b: 自己投稿下的评论（2026-10-21 使用者要求：第 0 步优先级最高） ==========
 
 @tool()
-async def bili_my_video_comments(num: int = 10, videos: int = 3) -> str:
-    """
-    看我自己投稿的视频下面有哪些评论 —— 这是「先回自己作品的评论」的唯一入口。
+async def bili_my_video_comments(num: int = 30, videos: int = 3, cursor: str = "", max_pages: int = 3) -> str:
+    """Scan all own uploads and their comment threads, preserving unfinished resources.
 
-    ⭐ 为什么有这只：bili_received_replies 只拉「回复我的评论」的通知；自己投稿下的
-    直接新评论（没 @ 我、没回我）不在任何通知里 ⇒ 以前第 0 步永远看不见它们。
-    回复时用 bili_reply(bvid, rpid, root, text) —— 和回别人视频下的评论同一只工具。
-
-    Args:
-        num: 每个视频最多看几条评论（默认 10，最多 30，按时间倒序）
-        videos: 查最近几个投稿（默认 3，最多 10）
-
-    Returns:
-        拍平的评论列表（跨视频）：rpid/root/aid/bvid 全是**字符串**（64 位大数，
-        转 number 末几位会被抹成 0）——is_me=true 的是我自己发的楼，跳过别回。
+    The cursor rotates pending resources; all fetched rows are returned. num is
+    a soft batch target rather than a cross-video truncation limit.
     """
     cred = get_cred()
     try:
+        state = _inbox_cursor(cursor, "own-videos")
+        page = max(1, int(state.get("video_page") or 1))
+        pending = state.get("pending") or []
+        if not isinstance(pending, list) or len(pending) > 100:
+            raise ValueError("Invalid own-video cursor")
         me = await _self_mid(cred)
         if not me:
-            return json.dumps({"error": "拿不到自己的 UID（登录态可能过期了）"}, ensure_ascii=False)
-        # ⭐ get_videos 的返回：{"page": {...}, "list": {"vlist": [...]}}；vlist 默认按发布时间倒序
-        vids = await user.User(me, credential=cred).get_videos(pn=1, ps=max(1, min(int(videos or 3), 10)))
-        vlist = ((vids.get("list") or {}).get("vlist") or [])[: max(1, min(int(videos or 3), 10))]
-    except Exception as e:
-        return json.dumps({"error": f"取不到我的投稿列表：{e}"}, ensure_ascii=False)
-    if not vlist:
-        return json.dumps({
-            "count": 0, "items": [], "videos": [],
-            "hint": "我还没有投稿（正常结果，不算错）——第 0 步里这项直接跳过",
-        }, ensure_ascii=False)
-
-    items = []
-    for v in vlist:
-        # ⭐ aid 是 19 位大数（≈1.17e16 起跳），Python int 没问题，但**必须回字符串**给宿主
-        aid = str(v.get("aid") or "")
-        bvid = str(v.get("bvid") or "")
-        title = str(v.get("title") or "")
+            raise ValueError("拿不到自己的 UID，登录态可能过期")
+        video_more = bool(state.get("video_more", True))
+        # A continuation keeps its original page size even if the next caller's
+        # UI defaults changed, otherwise pn would jump over older uploads.
+        page_size = max(1, min(int(state.get("video_page_size") or videos or 3), 30))
+        if not pending and video_more:
+            listing = await user.User(me, credential=cred).get_videos(pn=page, ps=page_size)
+            rows = (listing.get("list") or {}).get("vlist")
+            if not isinstance(rows, list):
+                raise ValueError("Upload page omitted vlist")
+            pending = [{"aid": str(row.get("aid") or "0"), "bvid": str(row.get("bvid") or ""),
+                        "title": str(row.get("title") or "")[:300], "cursor": ""} for row in rows]
+            total = (listing.get("page") or {}).get("count")
+            video_more = page * page_size < int(total) if total is not None else len(rows) >= page_size
+            page += 1
+    except Exception as error:
+        return json.dumps({"error": str(error)[:200]}, ensure_ascii=False)
+    items, looked, errors = [], [], []
+    calls = 0
+    while pending and calls < max(1, min(int(max_pages or 3), 10)) and len(items) < max(1, min(int(num or 30), 200)):
+        selected = pending.pop(0)
         try:
-            sec = await comment.get_comments(
-                int(aid), comment.CommentResourceType.VIDEO, 1,
-                comment.OrderType.TIME, credential=cred,
-            )
-        except Exception as e:
-            items.append({"aid": aid, "bvid": bvid, "title": title, "error": f"取不到评论区：{e}"})
-            continue
-        for c in (sec.get("replies") or []):
-            if not isinstance(c, dict):
-                continue
-            mem = c.get("member") or {}
-            ct = int(c.get("ctime") or 0)
-            items.append({
-                # ⭐ rpid/root/aid 一律字符串（64 位大数，JS Number 会掉精度）
-                "rpid": str(c.get("rpid") or ""),
-                "root": str(c.get("root") or 0),
-                "parent": str(c.get("parent") or 0),
-                "aid": aid,
-                "bvid": bvid,
-                "title": title,
-                "uid": str(mem.get("mid") or ""),
-                "user": str(mem.get("uname") or ""),
-                "said": str(((c.get("content") or {}).get("message")) or "")[:200],
-                "like": int(c.get("like") or 0),
-                "rcount": int(c.get("rcount") or 0),
-                "is_me": str(mem.get("mid") or "") == str(me),
-                "time": ct,
-                "time_str": ts_to_day(ct),
-                "days_ago": _days_ago(ct),
-            })
-    # 新的在前（ctime 降序）
-    items.sort(key=lambda x: x.get("time") or 0, reverse=True)
-    return json.dumps({
-        "count": len(items),
-        "items": items[: max(1, min(int(num or 10), 30))],
-        "videos": [{"aid": str(v.get("aid") or ""), "bvid": str(v.get("bvid") or ""),
-                    "title": str(v.get("title") or ""), "created": int(v.get("created") or 0)} for v in vlist],
-        "hint": ("自己视频下还没有评论（正常结果）" if not items else
-                 "⚠️ 回这些评论用 bili_reply(bvid, rpid, root, text)：楼中楼时 root 填楼主的 rpid，"
-                 "一级评论不用填 root。is_me=true 的是自己发的楼，跳过"),
-    }, ensure_ascii=False)
+            aid = normalize_id(selected["aid"], allow_zero=False)
+            part = await _scan_inbox_comments(oid=int(aid), resource=comment.CommentResourceType.VIDEO,
+                kind="video", resource_id=aid, credential=cred, me=me, cursor=str(selected.get("cursor") or ""),
+                num=num, max_pages=1, bvid=str(selected.get("bvid") or ""), title=str(selected.get("title") or ""))
+        except Exception as error:
+            pending.insert(0, selected)
+            errors.append({"bvid": selected.get("bvid"), "code": "fetch_failed", "error": str(error)[:200]})
+            break
+        calls += part["pages_read"]
+        items.extend(part["items"])
+        looked.append({"aid": aid, "bvid": selected["bvid"], "title": selected["title"]})
+        if part["has_more"]:
+            pending.append({**selected, "cursor": part["next_cursor"]})
+        errors.extend(part["partial_errors"])
+        if part["partial_errors"]:
+            break
+    has_more = bool(pending or video_more)
+    next_cursor = _cursor_text({"kind": "own-videos", "video_page": page, "video_page_size": page_size,
+                                "video_more": video_more, "pending": pending}) if has_more else ""
+    return json.dumps({"count": len(items), "items": items, "videos": looked, "has_more": has_more,
+                       "next_cursor": next_cursor, "pages_read": calls, "partial_errors": errors,
+                       "hint": "包含自己旧投稿及楼中楼；所有已取到的评论均返回，不再跨视频截断。继续 next_cursor 直到 has_more=false。"}, ensure_ascii=False)
+
 
 
 # ========== Tool: 判重账本状态（只读） ==========

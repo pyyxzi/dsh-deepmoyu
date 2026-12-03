@@ -16,7 +16,7 @@ const base = {
 
 test('one bounded default persona describes the lively fish without supplying repeatable lines', () => {
   const chineseLength = [...DAFEIYU_DEFAULT_PERSONA].filter(char => /\p{Script=Han}/u.test(char)).length
-  assert.ok(chineseLength >= 150 && chineseLength <= 230)
+  assert.ok(chineseLength >= 150 && chineseLength <= 600)
   assert.match(DAFEIYU_DEFAULT_PERSONA, /你是大肥鱼.*鲸鱼摸鱼.*鲸鱼娘/)
   assert.match(DAFEIYU_DEFAULT_PERSONA, /聪明、贪吃、爱面子.*嘴硬心软.*小脾气/)
   assert.match(DAFEIYU_DEFAULT_PERSONA, /像朋友混群聊天.*几字短梗.*不凑长度/)
@@ -44,7 +44,7 @@ test('shared style permits warm pushback and serious answers while keeping casua
 test('persona guide encodes natural, content-first fish replies without a catchphrase recipe', () => {
   assert.match(DAFEIYU_REPLY_GUIDE, /客服/)
   assert.match(DAFEIYU_REPLY_GUIDE, /固定口癖/)
-  assert.match(DAFEIYU_REPLY_GUIDE, /不要求具体细节加反应/)
+  assert.match(DAFEIYU_REPLY_GUIDE, /先找到自己真正在意的细节或对方的意思/)
   assert.match(DAFEIYU_REPLY_GUIDE, /不默认追问.*不把一句玩笑展开成认真分析/)
   assert.doesNotMatch(DAFEIYU_REPLY_GUIDE, /先接住.*再说自己的反应|通常一两句|情绪有触发点和轻重/)
   assert.equal(DAFEIYU_REPLY_STYLE_RULES.short, true)
@@ -61,7 +61,7 @@ test('session objective carries the shared reply guide and stays non-template', 
   const prompt = buildFeiyuObjective(base)
   assert.ok(prompt.includes(DAFEIYU_REPLY_GUIDE))
   assert.match(prompt, /几字、一句、短梗或笑一下/)
-  assert.match(prompt, /不要求具体细节加反应/)
+  assert.match(prompt, /先找到自己真正在意的细节或对方的意思/)
   assert.match(prompt, /不用「」摘抄原文/)
   assert.match(prompt, /不补人生道理或客服收尾/)
   assert.doesNotMatch(prompt, /每条.*本鱼.*呜/)
@@ -72,7 +72,10 @@ test('visible browsing speech uses the current persona in the initial goal and e
     for (const prompt of [buildFeiyuObjective({ ...base, mode }), buildLiveBrief({ ...base, mode, picked: 0, moments: 0 })]) {
       assert.ok(prompt.includes(DAFEIYU_BROWSING_CHAT_GUIDE))
       assert.match(prompt, /普通消息、bili_say和一轮结束/)
-      assert.match(prompt, /不强制每条或每轮发言/)
+      assert.match(prompt, /先发一句简短的普通助手消息，再调用工具/)
+      assert.match(prompt, /约一分钟没说话/)
+      assert.match(prompt, /不强制每条视频发言/)
+      assert.match(prompt, /不输出<thinking>或<analysis>标签/)
       assert.match(prompt, /旧目标、旧章程要求每次挑完解释理由.*不再适用/)
       assert.match(prompt, /不复述工具回执/)
       assert.match(prompt, /不.*玩笑掩盖失败/)
@@ -99,7 +102,7 @@ test('a custom global persona replaces the bundled voice and writing recipes in 
   for (const prompt of prompts) {
     assert.match(prompt, /当前全局人格/)
     assert.doesNotMatch(prompt, /你是大肥鱼，也叫鲸鱼摸鱼/)
-    assert.doesNotMatch(prompt, /不要求具体细节加反应/)
+    assert.doesNotMatch(prompt, /先找到自己真正在意的细节或对方的意思/)
   }
   const active = characterPrompt(cfg)
   assert.match(active, /CUSTOM_PERSONA: terse, dry and formal/)

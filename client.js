@@ -77,7 +77,16 @@ window.__ModuleLoader__.load({
     const fetchSignal = () => {
       try { return AbortSignal.timeout(FETCH_TIMEOUT_MS) } catch { return undefined }
     }
-    const jget = async (p) => asJson(await fetch(API + p, { credentials: 'same-origin', signal: fetchSignal() }))
+    const jget = async (p, signal) => {
+      if (!signal) return asJson(await fetch(API + p, { credentials: 'same-origin', signal: fetchSignal() }))
+      const controller = new AbortController()
+      const abort = () => controller.abort()
+      signal.addEventListener('abort', abort, { once: true })
+      if (signal.aborted) abort()
+      const timer = setTimeout(abort, FETCH_TIMEOUT_MS)
+      try { return await asJson(await fetch(API + p, { credentials: 'same-origin', signal: controller.signal })) }
+      finally { clearTimeout(timer); signal.removeEventListener('abort', abort) }
+    }
     const jpost = async (p, body) => asJson(await fetch(API + p, {
       method: 'POST',
       credentials: 'same-origin',
@@ -202,6 +211,9 @@ window.__ModuleLoader__.load({
 [data-bd-logrow] time{flex:none;font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-tertiary,#9aa0a6);}
 [data-bd-logevent]{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 [data-bd-logrow] [data-bd-pre]{max-height:120px;margin-top:4px;}
+[data-bd-video-history-card]{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2,rgba(255,255,255,.08));border-radius:9px;background:var(--dsw-alias-bg-overlay,rgba(128,128,128,.04));}
+[data-bd-video-history-meta]{display:flex;flex-wrap:wrap;gap:5px 14px;font-size:11px;line-height:1.5;color:var(--dsw-alias-label-secondary,#687987);}
+[data-bd-video-history-meta] span{overflow-wrap:anywhere;}
 
 /* ═══════════ 🐾 桌宠（2026-10-26 桌宠化改造）═══════════
  * 挂在自建 DOM（document.body）上的常驻浮层，选择器全部带 [data-bd-pet-*] 前缀，
@@ -908,6 +920,21 @@ window.__ModuleLoader__.load({
 [data-bd-sticker-upload-fields] input[type="file"]::file-selector-button{border:1px solid #c5d8df;border-radius:6px;background:#f7faf9;color:#345e71;padding:6px 9px;margin-right:9px;cursor:pointer;}
 [data-bd-sticker-fileinfo]{color:#527a78;overflow-wrap:anywhere;font-size:11px;line-height:1.7;}
 @media(max-width:500px){[data-bd-sticker-upload]{grid-template-columns:minmax(0,1fr);gap:12px;}[data-bd-sticker-upload-preview]{width:88px;}}
+/* Quiet, page-scoped additions to the existing paper workbench. */
+[data-bd-autonomy-metrics]{display:flex;flex-wrap:wrap;gap:9px 24px;padding:4px 0 10px;border-bottom:1px solid #dce7e6;}
+[data-bd-autonomy-metrics]>span{display:flex;align-items:baseline;gap:7px;font-size:11px;color:#607d86;}
+[data-bd-autonomy-metrics] b{font-size:23px;font-weight:500;color:#2d6570;font-variant-numeric:tabular-nums;}
+[data-bd-inbox-list]{display:flex;flex-direction:column;max-height:310px;overflow:auto;overscroll-behavior:contain;}
+[data-bd-inbox-item]{padding:12px 0;border-bottom:1px solid #e0e9e8;min-width:0;}
+[data-bd-inbox-item]:last-child{border-bottom:0;}
+[data-bd-inbox-item] p{margin:7px 0;font-size:12px;line-height:1.7;overflow-wrap:anywhere;white-space:pre-wrap;}
+[data-bd-journal-paper]{border:1px solid #dce5df;border-left:3px solid #78a59b;border-radius:7px;background:#fbfcf6;padding:20px;max-height:430px;overflow:auto;overscroll-behavior:contain;}
+[data-bd-journal-paper] pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;font-family:Georgia,'Noto Serif SC','Songti SC',serif;font-size:13px;line-height:1.95;color:#36564e;}
+[data-bd-journal-paper] h2{font-family:Georgia,'Noto Serif SC','Songti SC',serif;font-size:21px;line-height:1.5;color:#38594e;margin:0 0 18px;font-weight:500;}
+[data-bd-journal-paper] h3{font-size:14px;line-height:1.7;margin:22px 0 9px;color:#365b57;}
+[data-bd-journal-paper] p,[data-bd-journal-paper] blockquote{font-family:Georgia,'Noto Serif SC','Songti SC',serif;font-size:13px;line-height:1.95;color:#42625a;margin:11px 0;overflow-wrap:anywhere;}
+[data-bd-journal-paper] a{color:#387f84;text-decoration:underline;text-underline-offset:3px;}
+[data-bd-evidence]{margin:4px 0;padding:8px 11px;border-left:2px solid #a9c7bd;background:#f2f7f1;font-size:11px;line-height:1.75;overflow-wrap:anywhere;}
 /* Menu previews reuse the status snapshot and never issue a request on hover.
  * ⭐ 2026-10-28 重画：旧版是纸白衬线卡（Noto Serif 标题 + 打字机 eyebrow + 直角上沿），
  *    和天蓝主题的菜单/弹窗完全两个时代 —— 使用者反馈「风格明显不搭」。
@@ -1107,7 +1134,7 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function useStatus(intervalMs, paused = false) {
+    function useStatus(intervalMs, paused = false, foreground = true) {
       const [st, setSt] = React.useState(null)
       // ⭐ 2026-10-19（用户报"没有开关这一项，只能让 ai 帮我开"）：读不到配置时界面只显示"读设置中…"，
       //    用户会以为是开关坏了 ✗ ⇒ 数一下连续失败次数，交给界面把话说清楚（版本太旧 / 没重启 / 读不到）
@@ -1122,17 +1149,22 @@ window.__ModuleLoader__.load({
          ⚠️ 本地乐观更新（patch / petShow 切换）改的是 st、rev 没变 ⇒ 不会被 unchanged 那趟冲掉，
             比以前"下一次轮询拿服务端真值盖回来"更稳。 */
       const revRef = React.useRef('')
+      // Closed, idle pets need only two snapshots a minute. Open panels and active runs keep the live cadence.
+      const pollMs = foreground || st?.feiyu?.active || st?.bgBusy ? intervalMs || 5000 : 30000
       React.useEffect(() => {
         /* ⭐ paused：父组件已经在轮同一份 /status 时（弹窗共享桌宠根的那份），这里就不再起第二条轮询 */
         if (paused) return undefined
         let alive = true
+        let controller = null
         const tick = async () => {
+          if (!alive || document.hidden) return
           if (inFlight.current) return
           inFlight.current = true
           const seq = ++requestSeq.current
           const epoch = localEpoch.current
+          controller = typeof AbortController === 'function' ? new AbortController() : null
           try {
-            const d = await jget('/status' + (revRef.current ? '?rev=' + encodeURIComponent(revRef.current) : ''))
+            const d = await jget('/status' + (revRef.current ? '?rev=' + encodeURIComponent(revRef.current) : ''), controller?.signal)
             if (!alive || seq !== requestSeq.current || epoch !== localEpoch.current) return
             if (d && d.ok) {
               setFails(0)
@@ -1144,9 +1176,15 @@ window.__ModuleLoader__.load({
           finally { if (seq === requestSeq.current) inFlight.current = false }
         }
         tick()
-        const t = setInterval(tick, intervalMs || 5000)
-        return () => { alive = false; requestSeq.current += 1; inFlight.current = false; clearInterval(t) }
-      }, [intervalMs, paused])
+        const t = setInterval(tick, pollMs)
+        const onVisibility = () => { if (!document.hidden) tick() }
+        document.addEventListener('visibilitychange', onVisibility)
+        return () => {
+          alive = false; requestSeq.current += 1; inFlight.current = false
+          clearInterval(t); controller?.abort()
+          document.removeEventListener('visibilitychange', onVisibility)
+        }
+      }, [pollMs, paused])
       return [st, externalSet.current, fails]
     }
 
@@ -1341,8 +1379,10 @@ window.__ModuleLoader__.load({
       const [toasts, setToasts] = React.useState([])
       const seq = React.useRef(0)
       const timers = React.useRef(new Set())
+      const alive = React.useRef(true)
       const pushRef = React.useRef(null)
       if (!pushRef.current) pushRef.current = (text, tone) => {
+        if (!alive.current) return
         const id = ++seq.current
         setToasts((old) => old.concat([{ id, text: String(text ?? ''), tone: tone || '' }]).slice(-3))
         const timer = setTimeout(() => {
@@ -1351,7 +1391,7 @@ window.__ModuleLoader__.load({
         }, 4600)
         timers.current.add(timer)
       }
-      React.useEffect(() => () => { for (const t of timers.current) clearTimeout(t) }, [])
+      React.useEffect(() => { alive.current = true; return () => { alive.current = false; for (const t of timers.current) clearTimeout(t); timers.current.clear() } }, [])
       return [toasts, pushRef.current]
     }
 
@@ -1360,7 +1400,7 @@ window.__ModuleLoader__.load({
      *    现在使用者指定了本体形象图，就走后端静态路由 `/api/bili-duty/pet/image`（白名单只给 pet）。
      *    图挂了（路由不在/文件丢了）自动退回 CSS 那条鱼 —— 失败点仍然是有的，但兜住了。
      * aura 由父级按 /status 算好传进来：idle 空闲 / run 鲸鱼摸鱼在刷 / bg 后台轮 / err 没登录或读不到状态 */
-    function PetFish({ aura, bubbles, title, reaction, reducedMotion }) {
+    function PetFish({ aura, title, reaction, reducedMotion }) {
       const [imgOk, setImgOk] = React.useState(true)
       return h('div', { 'data-bd-pet-fish': '', 'data-aura': aura || 'idle', 'data-reaction': reaction?.kind,
         'data-reduced-motion': reducedMotion ? '' : undefined, title: title || '' },
@@ -1380,10 +1420,45 @@ window.__ModuleLoader__.load({
             h('i', { key: 'mouth', 'data-bd-pet-mouth': '' }),
           ],
         reaction ? h('span', { 'data-bd-pet-reaction': '', 'aria-hidden': true }, reaction.symbol, h('small', {}, reaction.label)) : null,
-        (reducedMotion ? [] : bubbles).map((b) => h('i', {
-          'data-bd-pet-bubble': '', key: b.id,
-          style: { '--dx': b.dx + 'px', '--s': b.s + 'px', '--t': b.t + 's', '--d': b.d + 's' },
-        })))
+        reducedMotion ? null : h(PetBubbles))
+    }
+
+    // Bubble lifetimes stay in their own tiny subtree instead of re-rendering the whole workbench.
+    function PetBubbles() {
+      const [bubbles, setBubbles] = React.useState([])
+      React.useEffect(() => {
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return undefined
+        let dead = false, seq = 0, timer = null
+        const expiry = new Set()
+        const clear = () => {
+          clearTimeout(timer); timer = null
+          for (const id of expiry) clearTimeout(id)
+          expiry.clear()
+        }
+        const spawn = () => {
+          if (dead || document.hidden) return
+          const add = Array.from({ length: Math.random() < 0.4 ? 2 : 1 }, (_, i) => {
+            const bubble = { id: ++seq, dx: 4 + Math.round(Math.random() * 20), s: 4 + Math.round(Math.random() * 4), t: 2.8 + Math.random() * 1.4, d: i * 0.45 }
+            const id = setTimeout(() => {
+              expiry.delete(id)
+              if (!dead) setBubbles(old => old.filter(row => row.id !== bubble.id))
+            }, 4600 + i * 500)
+            expiry.add(id)
+            return bubble
+          })
+          setBubbles(old => old.concat(add).slice(-6))
+          timer = setTimeout(spawn, 5600 + Math.random() * 3400)
+        }
+        const onVisibility = () => {
+          clear(); setBubbles([])
+          if (!document.hidden) timer = setTimeout(spawn, 2400)
+        }
+        onVisibility()
+        document.addEventListener('visibilitychange', onVisibility)
+        return () => { dead = true; clear(); document.removeEventListener('visibilitychange', onVisibility) }
+      }, [])
+      return bubbles.map(b => h('i', { 'data-bd-pet-bubble': '', key: b.id,
+        style: { '--dx': b.dx + 'px', '--s': b.s + 'px', '--t': b.t + 's', '--d': b.d + 's' } }))
     }
 
     /* 🐟 状态卡：字段全部来自 /status（feiyu 激活/轮次/今日挑选/本轮 token、bgBusy、loggedIn） */
@@ -1417,6 +1492,158 @@ window.__ModuleLoader__.load({
           h('span', {}, '每 5 秒刷新' + (Number(st && st.activeDays) > 0 ? ' · 连续运行 ' + st.activeDays + ' 天' : ''))),
         h('div', { 'data-bd-pet-status': '' },
           rows.map(([k, v]) => h('div', { 'data-bd-pet-kv': '', key: k }, h('span', {}, k), h('b', {}, v)))))
+    }
+
+    // Each mounted page owns its requests; late responses never update an unmounted page.
+    function usePageResource(path, interval = 20000) {
+      const [data, setData] = React.useState(null), [error, setError] = React.useState(''), [loading, setLoading] = React.useState(false)
+      const lifetime = React.useRef(0), active = React.useRef(false), inFlight = React.useRef(false), missing = React.useRef(false)
+      const currentPath = React.useRef(path); currentPath.current = path
+      const reload = React.useCallback(async (manual = false) => {
+        if (!active.current || currentPath.current !== path || inFlight.current || missing.current && !manual) return null
+        const version = lifetime.current
+        inFlight.current = true; if (manual) missing.current = false
+        setLoading(true)
+        try {
+          const result = await jget(path)
+          if (!result?.ok) throw new Error(result?.error || '读取失败')
+          if (active.current && lifetime.current === version) { setData(result); setError('') }
+          return result
+        } catch (err) {
+          if (active.current && lifetime.current === version) {
+            missing.current = err?.status === 404 || /^HTTP 404\b/.test(String(err?.message || ''))
+            setError(missing.current ? '当前后端尚未加载此功能，请完整重启 DSH 后重试。' : String(err?.message || err))
+          }
+          return null
+        } finally {
+          if (lifetime.current === version) { inFlight.current = false; if (active.current) setLoading(false) }
+        }
+      }, [path])
+      React.useEffect(() => {
+        active.current = true; lifetime.current++; inFlight.current = false; missing.current = false; setData(null); setError('')
+        reload()
+        const timer = interval ? setInterval(() => { if (!document.hidden) reload() }, interval) : null
+        return () => { active.current = false; lifetime.current++; if (timer !== null) clearInterval(timer) }
+      }, [path, interval, reload])
+      return { data, error, loading, reload, active }
+    }
+    const autonomyMetric = (label, value) => h('span', { key: label }, h('b', {}, value != null && Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : '—'), label)
+    function PetInboxPanel({ st, patch }) {
+      const status = usePageResource('/autonomy'), [cursor, setCursor] = React.useState(''), [history, setHistory] = React.useState([])
+      const page = usePageResource('/inbox?limit=30&cursor=' + encodeURIComponent(cursor))
+      const [working, setWorking] = React.useState(false), [actionError, setActionError] = React.useState('')
+      const lock = React.useRef(false), cfg = st?.config || {}, summary = status.data?.inbox || {}, counts = summary.counts || {}
+      const sync = async () => {
+        if (lock.current) return
+        lock.current = true; setWorking(true); setActionError('')
+        try {
+          const result = await jpost('/autonomy/tick', { task: 'inbox' })
+          if (!result?.ok) throw new Error(result?.error || '收件检查未完成')
+          if (status.active.current) await Promise.all([status.reload(true), page.reload(true)])
+        } catch (err) { if (status.active.current) setActionError(String(err?.message || err)) }
+        finally { lock.current = false; if (status.active.current) setWorking(false) }
+      }
+      const labels = { discovered: '已收件', needs_context: '补充上下文中', ready: '待回复', sending: '正在回复', retry_wait: '等待重试', sent: '已回复', needs_attention: '需核对', excluded: '已排除' }
+      const channels = { dm: '私信', received: '收到的回复', video: '视频评论', opus: '动态评论' }
+      const rows = Array.isArray(page.data?.items) ? page.data.items : []
+      return h('section', { 'data-bd-sec': '', 'data-bd-inbox-panel': '' },
+        h('div', { 'data-bd-row': '' }, h('div', { 'data-bd-h': '', 'data-bd-grow': '' }, h('b', {}, '有人在等回复')),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working, onClick: sync }, working ? '正在检查…' : '检查新消息')),
+        h('div', { 'data-bd-autonomy-metrics': '' }, autonomyMetric('待处理', summary.pending), autonomyMetric('已回复', counts.sent), autonomyMetric('需核对', summary.attention)),
+        h(ToggleRow, { label: '自动处理收件待办', on: cfg.inboxAutoReply !== false, disabled: working,
+          note: '持续检查私信、视频评论和动态评论；按各通道已有授权回复，失败项保留在待办中。', onChange: value => patch({ inboxAutoReply: value }, '自动处理收件待办') }),
+        status.error || page.error || actionError ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, actionError || page.error || status.error,
+          h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => { status.reload(true); page.reload(true) } }, '重新读取收件箱')) : null,
+        !page.data && !page.error ? h('div', { 'data-bd-note': '', role: 'status' }, '正在读取收件待办…') : null,
+        rows.length ? h('div', { 'data-bd-inbox-list': '', tabIndex: 0, 'aria-label': '收件待办列表' }, ...rows.map(row => h('article', { 'data-bd-inbox-item': '', key: row.id },
+          h('div', { 'data-bd-row': '' }, h('span', { 'data-bd-badge': '' }, channels[row.source] || '收件'), h('b', { 'data-bd-grow': '' }, row.name || '用户'),
+            h('span', { 'data-bd-note': '' }, labels[row.state] || '状态待核对')),
+          h('p', {}, row.content || '这条消息没有可显示的文字。'),
+          row.title ? h('div', { 'data-bd-note': '' }, row.title) : null,
+          row.reason ? h('div', { 'data-bd-note': '' }, String(row.reason)) : null,
+          row.nextAttemptAt ? h('div', { 'data-bd-note': '' }, '下次尝试：' + petFmtTime(row.nextAttemptAt)) : null)))
+          : page.data ? h('div', { 'data-bd-note': '' }, '目前没有收件待办。新消息会在检查后出现在这里。') : null,
+        h('div', { 'data-bd-row': '' }, h('span', { 'data-bd-note': '', 'data-bd-grow': '' }, '每 20 秒刷新本页 · 离开页面后停止'),
+          history.length ? h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => { setCursor(history[history.length - 1]); setHistory(history.slice(0, -1)) } }, '上一页收件') : null,
+          page.data?.next_cursor ? h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => { setHistory([...history, cursor]); setCursor(String(page.data.next_cursor)) } }, '下一页收件') : null))
+    }
+
+    function PetAutonomyStatus({ kind, st, patch }) {
+      const resource = usePageResource('/autonomy'), [working, setWorking] = React.useState(false), [actionError, setActionError] = React.useState('')
+      const lock = React.useRef(false), cfg = st?.config || {}, data = resource.data?.[kind === 'learning' ? 'learning' : 'stickerReview'] || {}
+      const run = async () => {
+        if (lock.current) return
+        lock.current = true; setWorking(true); setActionError('')
+        try {
+          const result = await jpost('/autonomy/tick', { task: kind === 'learning' ? 'learning' : 'stickers' })
+          if (!result?.ok) throw new Error(result?.error || '本次处理未完成')
+          if (resource.active.current) await resource.reload(true)
+        } catch (err) { if (resource.active.current) setActionError(String(err?.message || err)) }
+        finally { lock.current = false; if (resource.active.current) setWorking(false) }
+      }
+      const learning = kind === 'learning'
+      return h('section', { 'data-bd-sec': '', 'data-bd-span': '2', 'data-bd-autonomy-panel': kind },
+        h('div', { 'data-bd-row': '' }, h('div', { 'data-bd-h': '', 'data-bd-grow': '' }, h('b', {}, learning ? '从阅读里学到东西' : '把旧表情重新看一遍')),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working || data.running, onClick: run }, working ? '正在处理…' : learning ? '处理学习队列' : '补审旧表情')),
+        h(ToggleRow, { label: learning ? '阅读后自动提炼经验' : '自动补审旧表情', on: learning ? cfg.learningAutoCollect !== false : cfg.stickerAutoReview !== false,
+          disabled: working, note: learning ? '从实际字幕和公开互动提炼候选，核对原文后进入待审；不会因为只看见标题就记成知识。'
+            : '给旧图补上图意、情绪与适用场景；没有完成视觉审核的图片不冒充新审核结果。',
+          onChange: value => patch({ [learning ? 'learningAutoCollect' : 'stickerAutoReview']: value }, learning ? '自动学习提炼' : '旧表情自动补审') }),
+        learning ? h('div', { 'data-bd-autonomy-metrics': '' }, autonomyMetric('待提炼', data.queued), autonomyMetric('已处理来源', data.completed), autonomyMetric('需处理', data.stalled))
+          : h('div', { 'data-bd-note': '', role: 'status' }, !resource.data ? '正在读取补审状态…' : data.running ? '正在补审，一张张核对实际图片。' : `还有 ${Math.max(0, Number(data.pending) || 0)} 张等待视觉补审。`),
+        learning && data.lastResult ? h('div', { 'data-bd-note': '' }, `最近一次提炼：新增 ${Number(data.lastResult.added) || 0} 条，合并 ${Number(data.lastResult.merged) || 0} 条。` ) : null,
+        learning && data.lastReviewResult ? h('div', { 'data-bd-note': '' }, `最近一次审核：批准 ${Number(data.lastReviewResult.approved) || 0} 条，拒绝 ${Number(data.lastReviewResult.rejected) || 0} 条。`) : null,
+        resource.error || actionError || data.lastError ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, actionError || resource.error || String(data.lastError),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => resource.reload(true) }, '刷新处理状态')) : null)
+    }
+
+    function renderJournalMarkdown(text) {
+      const inline = line => {
+        const parts = [], pattern = /\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g
+        let start = 0
+        for (const match of line.matchAll(pattern)) {
+          parts.push(line.slice(start, match.index))
+          parts.push(h('a', { key: match.index, href: match[2], target: '_blank', rel: 'noopener noreferrer' }, match[1]))
+          start = match.index + match[0].length
+        }
+        parts.push(line.slice(start)); return parts
+      }
+      return String(text || '').split(/\r?\n/).filter(line => line.trim() && !/^\s*<!--.*-->\s*$/.test(line))
+        .map((line, index) => {
+          const heading = line.match(/^(#{1,3})\s+(.+)$/)
+          if (heading) return h(heading[1].length === 1 ? 'h2' : 'h3', { key: index }, ...inline(heading[2]))
+          if (/^>\s?/.test(line)) return h('blockquote', { key: index }, ...inline(line.replace(/^>\s?/, '')))
+          return h('p', { key: index }, ...inline(line.replace(/^[-*]\s+/, '• ')))
+        })
+    }
+    function PetDailyJournal({ st, patch, copyText }) {
+      const [day, setDay] = React.useState(st?.today || new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()))
+      const resource = usePageResource('/journal?day=' + encodeURIComponent(day), 0), [working, setWorking] = React.useState(false), [actionError, setActionError] = React.useState('')
+      const lock = React.useRef(false), cfg = st?.config || {}, data = resource.data
+      const generate = async () => {
+        if (lock.current || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return
+        lock.current = true; setWorking(true); setActionError('')
+        try {
+          const result = await jpost('/journal/generate', { day })
+          if (!result?.ok) throw new Error(result?.error || '手记暂未生成')
+          if (resource.active.current) await resource.reload(true)
+        } catch (err) { if (resource.active.current) setActionError(String(err?.message || err)) }
+        finally { lock.current = false; if (resource.active.current) setWorking(false) }
+      }
+      return h('section', { 'data-bd-sec': '', 'data-bd-journal-panel': '' },
+        h('div', { 'data-bd-row': '' }, h('div', { 'data-bd-h': '', 'data-bd-grow': '' }, h('b', {}, '大肥鱼的每日手记')),
+          h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-note': '' }, '手记日期'), h('input', { 'data-bd-input': '', type: 'date', 'aria-label': '手记日期', value: day, onChange: e => { if (e.target.value) setDay(e.target.value) } }))),
+        h(ToggleRow, { label: '每天写一篇手记', on: cfg.journalEnabled !== false, disabled: working,
+          note: '记录真正读过的视频、自己的感想和还想追问的事。北京时间 23:30 整理当天手记，重启后补上遗漏日期。', onChange: value => patch({ journalEnabled: value }, '每日手记') }),
+        h('div', { 'data-bd-row': '' }, h('span', { 'data-bd-note': '', 'data-bd-grow': '' }, data ? `${Number(data.evidenceCount) || 0} 份阅读依据 · ${Number(data.reflectionCount) || 0} 条已保存感想`
+          + (data.finalizedRevision >= 0 ? ' · 已定稿' : data.exists ? ' · 持续补充中' : ' · 尚未生成') : '按日期读取 Markdown 手记'),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working || resource.loading, onClick: () => resource.reload(true) }, '刷新手记'),
+          h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: working || resource.loading, onClick: generate }, working ? '正在整理…' : '整理这一天')),
+        resource.error || actionError ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, actionError || resource.error) : null,
+        data?.text ? h('div', { 'data-bd-journal-paper': '', tabIndex: 0, 'aria-label': '每日手记 Markdown 预览' }, ...renderJournalMarkdown(data.text))
+          : h('div', { 'data-bd-note': '', role: 'status' }, resource.loading ? '正在翻开这一天…' : '这一天还没有手记。可以先读几条视频，再回来整理。'),
+        data?.text ? h('div', { 'data-bd-row': '' }, h('span', { 'data-bd-note': '', 'data-bd-grow': '' }, data.path || ''),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => copyText(data.text) }, '复制 Markdown')) : null)
     }
 
     /* 🪞 弹窗头像：角色立绘的脸部特写（/pet/image?name=face，服务端白名单路由）。
@@ -2137,9 +2364,17 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
   const learningUseNote = (row) => {
     const practice = row.practice && typeof row.practice === 'object' ? row.practice : {}
     const reported = Number.isSafeInteger(practice.reported) && practice.reported > 0 ? practice.reported : 0
-    if (!row.when && !reported) return null
+    const evidence = Array.isArray(row.evidence) ? row.evidence : []
+    const effective = ({ 'evidence-linked': '有原文依据 · 情境匹配时可用', 'legacy-needs-context': '历史经验 · 需补充原文或适用情境',
+      'not-approved': '尚未批准 · 不参与回复', 'disabled': '已停用', 'version-changed': '内容已变化 · 需重新审核' })[row.effectiveness]
+    if (!row.when && !reported && !effective && !evidence.length) return null
     return h('div', { 'data-bd-learning-application': '' },
+      effective ? h('div', { 'data-bd-note': '', 'data-bd-memory-effectiveness': row.effectiveness }, effective) : null,
       row.when ? h('div', { 'data-bd-note': '' }, '适用场景：' + String(row.when)) : null,
+      ...evidence.slice(0, 2).map((item, index) => h('div', { 'data-bd-evidence': '', key: index },
+        h('div', {}, String(item.quote || '')),
+        /^BV[0-9A-Za-z]{10}$/.test(item.bvid || '') ? h('a', { href: 'https://www.bilibili.com/video/' + item.bvid + (Number.isFinite(item.seconds) ? '?t=' + Math.floor(item.seconds) : ''), target: '_blank', rel: 'noopener noreferrer' }, '查看原文来源 · ' + item.bvid) : null)),
+      row.quality?.conflicts?.length ? h('div', { 'data-bd-note': '', 'data-warn': '' }, '与已有知识可能冲突，保留待审，需核对来源。') : null,
       reported ? h('div', { 'data-bd-note': '' }, '实践记录（角色自报）：' + reported + ' 次 · '
         + ({ tried: '已经尝试', helpful: '自评有帮助', unhelpful: '自评需调整' }[practice.lastOutcome] || '已记录'),
         practice.lastNote ? h('div', {}, String(practice.lastNote)) : null) : null)
@@ -2445,6 +2680,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       ...[['learned', '已学会'], ['review', '待审学习'], ['memory', '记忆检索']].map(([key, label]) => h('button', { key, type: 'button', 'data-bd-learning-workspace': key,
         'aria-pressed': learningWorkspace === key, onClick: () => { setLearningWorkspace(key); setLearnQ(null); setLearnOffset(0); setLearnError('') } }, label,
         key !== 'memory' ? h('span', { 'data-bd-note': '' }, ' · ' + Number(learnInfo[key === 'learned' ? 'approved' : 'pending'] || 0)) : null))) : null,
+    view === 'learning' ? h(PetAutonomyStatus, { kind: 'learning', st, patch }) : null,
     h('div', { 'data-bd-pet-grid': '', 'data-bd-other': '' },
       ...(view === 'learning' ? learningWorkspace !== 'memory' ? [learnCard()] : [memoryOverviewCard, memoryExplorerCard, soulCard] : [accountCard, updateCard, asrCard, mirrorCard, groundCard])))
 }
@@ -2574,7 +2810,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const reading = React.useRef(false)
       const writing = React.useRef(false)
       const [loading, setLoading] = React.useState(false)
-      const defaults = { stickerCollectProbability: 35, stickerCollectCooldown: 60, stickerSendProbability: 30, stickerSendCooldown: 180, stickerCapacity: 100 }
+      const defaults = { stickerCollectProbability: 35, stickerCollectCooldown: 60, stickerSendProbability: 30, stickerSendCooldown: 180, stickerCapacity: 150, stickerVisionModelId: '' }
       const field = (key) => draft[key] ?? cfg[key] ?? data?.settings?.[key] ?? defaults[key]
       const pull = async () => {
         if (reading.current || writing.current) return
@@ -2607,9 +2843,10 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const save = async (kind) => {
         try {
           const p = kind === 'collect' ? {
-            stickerCollectProbability: integer('stickerCollectProbability', 0, 100), stickerCollectCooldown: integer('stickerCollectCooldown', 0, 86400), stickerCapacity: integer('stickerCapacity', 1, 100),
-          } : { stickerSendProbability: integer('stickerSendProbability', 0, 100), stickerSendCooldown: integer('stickerSendCooldown', 0, 86400) }
-          if (await patch(p, kind === 'collect' ? '自动收集参数' : '自动配图参数')) setDraft((old) => Object.fromEntries(Object.entries(old).filter(([key]) => !(key in p))))
+            stickerCollectProbability: integer('stickerCollectProbability', 0, 100), stickerCollectCooldown: integer('stickerCollectCooldown', 0, 86400), stickerCapacity: integer('stickerCapacity', 1, 150),
+          } : kind === 'vision' ? { stickerVisionModelId: String(field('stickerVisionModelId') || '').trim() }
+            : { stickerSendProbability: integer('stickerSendProbability', 0, 100), stickerSendCooldown: integer('stickerSendCooldown', 0, 86400) }
+          if (await patch(p, kind === 'collect' ? '自动收集参数' : kind === 'vision' ? '视觉审核模型' : '自动配图参数')) setDraft((old) => Object.fromEntries(Object.entries(old).filter(([key]) => !(key in p))))
         } catch (e) { say(String(e?.message ?? e), 'warn') }
       }
       const clearUpload = () => {
@@ -2623,8 +2860,8 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         clearUpload()
         if (!file.size || file.size > 5 * 1024 * 1024) { setUploadError('请选择不超过 5 MB 的图片文件。'); return }
         const mime = String(file.type || '').toLowerCase()
-        if (!(mime ? /^image\/(png|jpeg|gif|webp)$/.test(mime) : /\.(png|jpe?g|gif|webp)$/i.test(file.name))) {
-          setUploadError('支持 PNG、JPEG、GIF、WebP 图片。'); return
+        if (!(mime ? /^image\/(png|jpeg|webp)$/.test(mime) : /\.(png|jpe?g|webp)$/i.test(file.name))) {
+          setUploadError('只支持静态 PNG、JPEG、WebP 图片，不收 GIF 动图。'); return
         }
         const version = fileVersion.current
         const reader = new FileReader()
@@ -2694,8 +2931,10 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const rows = Array.isArray(data?.stickers) ? data.stickers : []
       const pendingCount = data?.counts?.pending ?? rows.filter((item) => item.status === 'pending').length
       const q = query.trim().toLowerCase()
-      const shown = rows.filter((item) => (review === 'all' || (item.status || 'approved') === review) && (source === 'all' || item.source === source) && (!q || [item.name, item.description, ...(Array.isArray(item.tags) ? item.tags : [])].some((v) => String(v || '').toLowerCase().includes(q))))
+      const shown = rows.filter((item) => (review === 'all' || (item.status || 'approved') === review) && (source === 'all' || item.source === source) && (!q || [item.name, item.description, item.meaning, ...(item.contexts || []), ...(item.emotions || []), ...(Array.isArray(item.tags) ? item.tags : [])].some((v) => String(v || '').toLowerCase().includes(q))))
       const current = rows.find((item) => item.source + ':' + item.name === selected)
+      const visualState = item => item.fmt === 'gif' ? '旧 GIF · 不可发送' : item.status === 'pending' ? '待审核 · 暂不发送'
+        : item.needsVisualReview || !item.meaning || item.judged !== 'model' ? '历史图片 · 待视觉补审' : item.source === 'builtin' ? '内置 · 视觉已审核' : '视觉审核通过 · 可用'
       const disabled = Boolean(busy || working || loading)
       const input = (label, key, max, suffix, min = 0) => h('label', { 'data-bd-sticker-number': '' }, h('span', {}, label),
         h('span', {}, h('input', { 'data-bd-input': '', type: 'number', min, max, step: 1, 'aria-label': label, value: field(key), onChange: (e) => setDraft((old) => ({ ...old, [key]: e.target.value })) }), h('small', {}, suffix)))
@@ -2707,23 +2946,27 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         h('div', { 'data-bd-pet-grid': '', 'data-bd-sticker-controls': '' },
           h('section', { 'data-bd-sec': '' }, h('div', { 'data-bd-h': '' }, h('b', {}, '表情收集')),
             ToggleRow({ label: '从评论区自动收集', on: Boolean(cfg.stickerAutoCollect), disabled, note: '读取评论时，按设定概率收集附图。相同图片不重复收集；收满后，关掉人工审核时新图分数更高会顶掉最低分的那张。', onChange: (v) => patch({ stickerAutoCollect: v }, '自动收集表情') }),
-            ToggleRow({ label: '大模型判断值不值得收', on: cfg.stickerJudge !== false, disabled, note: '收集前先让模型看这条评论的文字、发图人、点赞和尺寸，判「当表情值不值得收」并打分。广告、二维码、隐私这类本地词表直接拦下。模型没给结论时照旧收，只是没有分数。', onChange: (v) => patch({ stickerJudge: v }, '表情趣味判断') }),
+            h('div', { 'data-bd-note': '' }, '先看实际图片，再判断清晰度、图意和适用场景。视觉模型不可用时保留原因，不把图片当成审核通过。'),
+            h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, '视觉审核模型'),
+              h('input', { 'data-bd-input': '', 'aria-label': '视觉审核模型', value: field('stickerVisionModelId'), placeholder: 'provider/model；留空跟随后台模型', onChange: e => setDraft(old => ({ ...old, stickerVisionModelId: e.target.value })) })),
+            h('button', { 'data-bd-btn': '', disabled, onClick: () => save('vision') }, '保存视觉模型'),
             ToggleRow({ label: '新表情人工审核', on: Boolean(cfg.stickerReview), disabled, note: '新收集和上传的图片经批准后方可配图。关闭仅影响后续新增图片，已有待审图片仍需审核。', onChange: (v) => patch({ stickerReview: v }, '表情人工审核') }),
-            input('收集概率', 'stickerCollectProbability', 100, '%'), input('收集冷却（秒）', 'stickerCollectCooldown', 86400, '秒'), input('收集容量', 'stickerCapacity', 100, '张', 1),
+            input('收集概率', 'stickerCollectProbability', 100, '%'), input('收集冷却（秒）', 'stickerCollectCooldown', 86400, '秒'), input('收集容量', 'stickerCapacity', 150, '张', 1),
             h('button', { 'data-bd-btn': '', disabled, onClick: () => save('collect') }, '保存收集参数')),
           h('section', { 'data-bd-sec': '' }, h('div', { 'data-bd-h': '' }, h('b', {}, '评论配图')),
             ToggleRow({ label: '新评论自动配图', on: Boolean(cfg.stickerAutoSend), disabled, note: '评论权限已开启时，从可用图库选择配图。仅适用于支持图片的新评论。', onChange: (v) => patch({ stickerAutoSend: v }, '自动配图') }),
             input('配图概率', 'stickerSendProbability', 100, '%'), input('配图冷却（秒）', 'stickerSendCooldown', 86400, '秒'),
             h('p', { 'data-bd-note': '' }, '0% 表示不自动配图，100% 表示每次符合条件时尝试配图。指定表情优先，评论和私信权限独立控制。动图（gif）不参与自动配图，显式选 gif 也会被拦 —— 账号没有评论动图权限（49044）。'),
             h('button', { 'data-bd-btn': '', disabled, onClick: () => save('send') }, '保存配图参数'))),
+        h(PetAutonomyStatus, { kind: 'stickers', st, patch }),
         h('section', { 'data-bd-sec': '', 'data-bd-sticker-upload-card': '' },
           h('div', { 'data-bd-h': '' }, h('b', {}, '上传本地表情')),
-          h('p', { 'data-bd-note': '', style: { margin: 0 } }, '支持 PNG、JPEG、GIF、WebP，单张不超过 5 MB。上传后归入收集表情；启用人工审核时进入待审队列，批准后可配图。'),
+          h('p', { 'data-bd-note': '', style: { margin: 0 } }, '只支持静态 PNG、JPEG、WebP，单张不超过 5 MB。先由所选视觉模型审核图意、适用情境与情绪；通过后，如启用人工审核，还需你批准才能配图。'),
           h('form', { 'data-bd-sticker-upload': '', onSubmit: upload },
             h('div', { 'data-bd-sticker-upload-preview': '', 'aria-label': '待上传图片预览' }, uploadPreview ? h('img', { src: uploadPreview, alt: uploadName || '待上传表情' }) : h('span', {}, '图片预览')),
             h('div', { 'data-bd-sticker-upload-fields': '' },
               h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, '选择本地图片'),
-                h('input', { ref: fileInput, type: 'file', accept: 'image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp', 'aria-label': '本地表情图片', disabled: Boolean(busy || working), onChange: chooseFile })),
+                h('input', { ref: fileInput, type: 'file', accept: 'image/png,image/jpeg,image/webp,.png,.jpg,.jpeg,.webp', 'aria-label': '本地表情图片', disabled: Boolean(busy || working), onChange: chooseFile })),
               routeMissing ? h('div', { 'data-bd-note': '', role: 'status' }, '图库接口尚未加载。请重启 DSH 后重试连接。') : null,
               uploadFile ? h('div', { 'data-bd-row': '' }, h('span', { 'data-bd-sticker-fileinfo': '', 'data-bd-grow': '' }, uploadFile.name + ' · ' + (uploadFile.size < 1024 * 1024 ? Math.max(1, Math.round(uploadFile.size / 1024)) + ' KB' : (uploadFile.size / 1024 / 1024).toFixed(2) + ' MB')),
                 h('button', { 'data-bd-btn': '', type: 'button', disabled: Boolean(working), onClick: clearUpload }, '取消选择')) : null,
@@ -2744,20 +2987,24 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           !data && error ? null : h('div', { 'data-bd-sticker-list': '', role: 'region', 'aria-label': '已有表情', tabIndex: 0 },
             shown.length ? h('div', { 'data-bd-sticker-grid': '' }, shown.map((item) => h('article', { 'data-bd-sticker-item': item.source, 'data-pending': item.status === 'pending' ? '' : undefined, key: item.source + ':' + item.name },
               h('button', { 'data-bd-sticker-open': '', 'aria-label': '查看表情：' + item.name, onClick: () => setSelected(item.source + ':' + item.name) }, h(PetStickerThumb, { item })),
-              h('div', { 'data-bd-sticker-caption': '' }, h('b', { title: item.name }, item.name), h('small', { 'data-bd-sticker-status': item.status === 'pending' ? '' : undefined }, item.source === 'builtin' ? '内置 · 只读' : item.status === 'pending' ? '待审核 · 暂不发送' : '收集表情 · 可用')),
-              h('div', { 'data-bd-sticker-itemfoot': '' }, h('span', {}, Array.isArray(item.tags) ? item.tags.slice(0, 2).join(' · ') : ''),
+              h('div', { 'data-bd-sticker-caption': '' }, h('b', { title: item.name }, item.name), h('small', { 'data-bd-sticker-status': item.status === 'pending' || item.fmt === 'gif' || item.needsVisualReview || !item.meaning ? '' : undefined }, visualState(item))),
+              h('div', { 'data-bd-sticker-itemfoot': '' }, h('span', {}, [item.meaning, ...(item.emotions || [])].filter(Boolean).slice(0, 2).join(' · ') || (Array.isArray(item.tags) ? item.tags.slice(0, 2).join(' · ') : '')),
                 item.removable && item.source === 'collected' && item.status !== 'pending' ? h('button', { 'data-bd-btn': '', 'data-sm': '', disabled, 'aria-label': '移除表情：' + item.name, onClick: () => forget(item) }, '移除') : null),
               reviewActions(item))))
               : h('div', { 'data-bd-sticker-empty': '' }, data ? q || source !== 'all' ? '无匹配的表情。' : review === 'pending' ? '暂无待审核表情。' : '暂无可用表情。可上传图片、手动收集或启用自动收集。' : '正在读取表情库…')),
           current ? h('div', { 'data-bd-sticker-detail': '' }, h(PetStickerThumb, { item: current, large: true }),
             h('div', {}, h('div', { 'data-bd-row': '' }, h('b', { 'data-bd-grow': '' }, current.name), h('button', { 'data-bd-btn': '', onClick: () => setSelected('') }, '收起预览')),
-              h('p', {}, current.description || '暂无描述'), h('p', {}, '来源：' + (current.from || (current.source === 'builtin' ? '内置表情库' : '手动收集'))),
+              h('p', {}, current.meaning || current.description || '暂无图意说明'),
+              current.contexts?.length ? h('p', {}, '适用情境：' + current.contexts.join('、')) : null,
+              current.emotions?.length ? h('p', {}, '情绪：' + current.emotions.join('、')) : null,
+              current.fmt === 'gif' ? h('p', { 'data-bd-note': '', 'data-warn': '' }, 'GIF 是旧版遗留条目，不会发送；移除后不能再重新收藏。') : null,
+              h('p', {}, '来源：' + (current.from || (current.source === 'builtin' ? '内置表情库' : '手动收集'))),
               current.addedAt ? h('p', {}, '收集时间：' + petFmtTime(current.addedAt)) : null,
               Array.isArray(current.tags) && current.tags.length ? h('p', {}, current.tags.join(' · ')) : null,
-              current.status === 'pending' ? h('p', { 'data-bd-sticker-status': '' }, '待审核，批准后加入可用图库。') : null,
+              h('p', { 'data-bd-note': '' }, visualState(current)),
               reviewActions(current))) : null,
-          h('div', { 'data-bd-note': '' }, data?.automation?.collectPending ? '正在收取 ' + data.automation.collectPending + ' 张，稍后刷新可查看。' : '自动收集保留来源并按图片内容去重。内置区只读，移除只影响自己收集的表情。')),
-        h('details', { 'data-bd-sec': '', 'data-bd-advanced': '' }, h('summary', {}, '手动收集'),
+          h('div', { 'data-bd-note': '' }, data?.automation?.collectPending ? '正在收取 ' + data.automation.collectPending + ' 张，稍后刷新可查看。' : '自动收集先下载图片，再由已配置的视觉模型审核；审核失败不会入库。内置区只读，移除只影响自己收集的表情。')),
+          h('details', { 'data-bd-sec': '', 'data-bd-advanced': '' }, h('summary', {}, '手动收集'),
           h('form', { 'data-bd-sticker-form': '', onSubmit: collect },
             h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, '表情名称'), h('input', { 'data-bd-input': '', 'aria-label': '表情名称', value: name, maxLength: 40, placeholder: '例如：好奇', onChange: (e) => setName(e.target.value) })),
             h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, '图片链接'), h('input', { 'data-bd-input': '', 'aria-label': '图片链接', type: 'url', value: url, placeholder: 'https://…', onChange: (e) => setUrl(e.target.value) })),
@@ -2833,6 +3080,12 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const [settingLogError, setSettingLogError] = React.useState('')
        const [settingLogFilter, setSettingLogFilter] = React.useState('')
        const [settingLogOpen, setSettingLogOpen] = React.useState({})
+      const localDateKey = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+      const [videoHistoryDate, setVideoHistoryDate] = React.useState(() => localDateKey())
+      const [videoHistory, setVideoHistory] = React.useState(null)
+      const [videoHistoryError, setVideoHistoryError] = React.useState('')
+      const [videoHistoryLoading, setVideoHistoryLoading] = React.useState(false)
+      const [videoHistoryRefresh, setVideoHistoryRefresh] = React.useState(0)
       /* 📡 活动流水（2026-10-27 从旧设置页搬进来 —— 桌宠化时它是唯一没跟进弹窗的主力功能）：
          单独 2.5 秒增量轮询，跟 5 秒的 /status 分开，不然那条流会一顿一顿的。 */
       const [acts, setActs] = React.useState([])
@@ -2841,6 +3094,21 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
          不然每 2.5s 打一次必 404 的接口，网络面板和日志里全是噪音。 */
       const [actRouteMissing, setActRouteMissing] = React.useState(false)
       const pvRunning = Boolean(pv && pv.running)
+      React.useEffect(() => {
+        if (tab !== 'logs' || logMode !== 'videos') return
+        let dead = false
+        setVideoHistoryLoading(true)
+        jget('/video-history?date=' + encodeURIComponent(videoHistoryDate)).then(result => {
+          if (dead) return
+          if (!result || result.ok === false) throw new Error(result?.error || '读不到视频回顾')
+          setVideoHistory(result)
+          setVideoHistoryError('')
+        }).catch(error => {
+          if (dead) return
+          setVideoHistoryError(String(error?.message || error))
+        }).finally(() => { if (!dead) setVideoHistoryLoading(false) })
+        return () => { dead = true }
+      }, [tab, logMode, videoHistoryDate, videoHistoryRefresh])
       React.useEffect(() => {
         if (tab !== 'video' || pvRouteMissing.current) return
         let dead = false
@@ -3415,6 +3683,30 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
            h('input', { 'data-bd-input': '', 'data-sm': '', value: settingLogFilter, placeholder: '筛事件、结果或错误', 'aria-label': '筛选运行日志', onChange: (e) => setSettingLogFilter(e.target.value) })),
         settingLogError ? h('div', { 'data-bd-msg': '', 'data-warn': '' }, '日志读取失败：' + settingLogError) : null,
         settingLogView())
+      const videoHistoryCard = () => {
+        const items = Array.isArray(videoHistory?.items) ? videoHistory.items : []
+        const labels = { read: '已读字幕', skipped: '已跳过', deferred: '稍后再试', unread: '尚未读字幕' }
+        return h('section', { 'data-bd-sec': '', 'data-bd-span': '2', 'data-bd-video-history': '' },
+          h('div', { 'data-bd-row': '' },
+            h('div', { 'data-bd-h': '', 'data-bd-grow': '' }, icon('film'), h('b', {}, '按视频回看')),
+            h('input', { 'data-bd-input': '', type: 'date', 'aria-label': '视频记录日期', value: videoHistoryDate,
+              onChange: event => setVideoHistoryDate(event.target.value) }),
+            h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: videoHistoryLoading,
+              onClick: () => setVideoHistoryRefresh(value => value + 1) }, videoHistoryLoading ? '正在读取…' : '刷新')),
+          h('div', { 'data-bd-note': '' }, '从本机活动记录整理来源、字幕状态、跳过或延后原因，以及最后动作；不保存字幕正文。'),
+          videoHistoryError ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, '视频记录读取失败：' + videoHistoryError) : null,
+          !videoHistoryError && !items.length ? h('div', { 'data-bd-empty': '' }, videoHistoryLoading ? '正在读取视频记录…' : '这一天还没有可回看的视频卡片。') : null,
+          ...items.map(item => h('article', { key: item.bvid, 'data-bd-video-history-card': '' },
+            h('div', { 'data-bd-row': '' }, h('b', { 'data-bd-grow': '' }, item.title || item.bvid),
+              h('a', { 'data-bd-btn': '', 'data-sm': '', href: item.url, target: '_blank', rel: 'noopener noreferrer' }, '打开视频')),
+            h('div', { 'data-bd-video-history-meta': '' },
+              h('span', {}, '来源：' + (item.source || '来源未记录')),
+              h('span', {}, '字幕：' + (labels[item.subtitleStatus] || '状态未知') + (item.subtitleReason ? ' · ' + item.subtitleReason : '')),
+              h('span', {}, 'UP：' + (item.author || '未记录')),
+              item.lastAction ? h('span', {}, '最后动作：' + item.lastAction + (item.lastActionAt ? ' · ' + petFmtTime(item.lastActionAt) : '')) : null),
+            ...(Array.isArray(item.observations) ? item.observations.map((note, index) => h('p', { key: item.bvid + ':note:' + index, 'data-bd-note': '' },
+              '观察：' + note.text + (note.at ? ' · ' + petFmtTime(note.at) : ''))) : []))))
+      }
       const runSettings = (mode) => {
         const prefix = mode === 'session' ? 'session' : 'background'
         const saved = {
@@ -3985,11 +4277,11 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
               '当前选择「仅私信」，公开评论已停用；自动评论开关保持开启但不执行。') : null) : null,
           ToggleRow({
             label: '自动回复评论', on: sw('replyToComments'), disabled: Boolean(busy),
-            note: '每轮检查收到的回复，由角色判断是否回复，无需逐条回复。',
+            note: '把收到的视频评论和动态评论纳入待办，逐条接话；缺少上下文或发送受限时保留原因。',
             onChange: (v) => patch({ replyToComments: v }, '自动回复评论'),
           }),
           sw('replyToComments') ? h('div', { 'data-bd-sub': '' },
-            h('div', { 'data-bd-note': '' }, '无固定条数上限；是否回复由角色自主判断。同一条评论只回复一次，避免对同一对象连续重复回复。')) : null,
+            h('div', { 'data-bd-note': '' }, '无固定条数上限；符合授权的评论逐条回复。同一条评论只回复一次，避免对同一对象连续重复回复。')) : null,
             h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: () => patch({ momentStyle: momentStyle || '随心情', momentPerDay: clampField('momentPerDay', momentPerDay, 0, 50) }, '动态设置') }, '保存动态设置')),
           h('section', { 'data-bd-sec': '' }, heading('key', '私信与投递'), ToggleRow({
             label: '私信投递', on: dmMode !== 'off' && dmMode !== null, disabled: Boolean(busy),
@@ -4015,16 +4307,16 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           /* 自动回复私信：跟「私信投递」是两件事（那是往外发成果，这是回别人发来的） */
           ToggleRow({
             label: '自动回复私信', on: sw('autoReplyDm'), disabled: Boolean(busy),
-            note: '根据新收到的私信判断是否回复，遵循角色设定，允许不回复。',
+            note: '新私信进入待办后逐条回复；消息缺少必要上下文或发送受限时保留具体原因。',
             onChange: (v) => patch({ autoReplyDm: v }, '自动回复私信'),
           }),
           sw('autoReplyDm') ? h('div', { 'data-bd-sub': '' },
             h('div', { 'data-bd-note': '' },
-              `无固定每日条数上限；是否回复由角色自主判断。同一条私信只回复一次，仅处理 ${DM_STALE_DAYS} 天内的消息。`),
+              `无固定每日条数上限；同一条私信只回复一次，仅处理 ${DM_STALE_DAYS} 天内的消息。`),
             h('div', { 'data-bd-row': '' },
               h('div', { 'data-bd-grow': '' },
                 h('div', { 'data-bd-label': '' }, '仅回复已关注的用户'),
-                h('div', { 'data-bd-note': '' }, '开启后，仅回复账号已关注的用户；关闭后可处理其他用户的新私信。是否回复仍由角色判断。')),
+                h('div', { 'data-bd-note': '' }, '开启后，仅回复账号已关注的用户；关闭后可处理其他用户的新私信。')),
               h(Switch, {
                 on: Boolean(sw('dmReplyFollowedOnly')), label: '仅回复已关注的用户', disabled: Boolean(busy),
                 onChange: (v) => patch({ dmReplyFollowedOnly: v }, '仅回复已关注的用户'),
@@ -4179,12 +4471,14 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
             h('button', { 'data-bd-btn': '', 'data-primary': '', 'data-bd-launch-action': mode, disabled: Boolean(busy) || active || (isSession && st.toolScope?.checked && !st.toolScope.supported),
               onClick: () => startRun(mode) }, busy === 'start-' + mode ? '正在启动…' : isSession ? '新开会话刷' : '开始后台刷'))
         })),
+        h(PetInboxPanel, { st, patch }),
         h(PetCuriosityJournal, { st, busy, onExplore: curiosityId => { setRunMode('session'); return startRun('session', { curiosityId }) } }),
         h('div', { 'data-bd-segments': '', role: 'group', 'aria-label': '运行方式' }, ...[['session','会话参数'], ['background','后台与定时']].map(([mode, label]) => h('button', { key: mode, 'aria-pressed': runMode === mode, onClick: () => setRunMode(mode) }, label))),
         runPage(runMode), runMode === 'background' ? scheduleCard() : null,
         h('details', { 'data-bd-run-details': '', open: Boolean(st.recovery?.needsAction) }, h('summary', {}, '运行计划与恢复'), runPlan(), weeklyRecoveryCard({ showReview: false })))
       const logsPage = () => h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'logs' },
         pageHead('运行日志', '近期活动、工具调用与运行事件。'),
+        h(PetDailyJournal, { st, patch, copyText }),
         h('section', { 'data-bd-sec': '', 'data-bd-log-summary': '' },
           h('div', { 'data-bd-h': '' }, icon('pulse'), h('b', {}, '近期活动摘要')),
           h('p', {}, (() => {
@@ -4201,11 +4495,11 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           })()),
           h('div', { 'data-bd-row': '' }, h('span', { 'data-bd-note': '', 'data-bd-grow': '' }, st.petEvent?.text || '暂无任务结果。'), h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => setTab('review') }, '数据回顾'))),
         h('div', { 'data-bd-row': '' },
-          h('div', { 'data-bd-segments': '', 'aria-label': '日志类型' }, ...[['events','运行事件'], ['activity','实时动态']].map(([mode, label]) => h('button', { key: mode, 'aria-pressed': logMode === mode, onClick: () => setLogMode(mode) }, label))),
+          h('div', { 'data-bd-segments': '', 'aria-label': '日志类型' }, ...[['events','运行事件'], ['activity','实时动态'], ['videos','按视频']].map(([mode, label]) => h('button', { key: mode, 'aria-pressed': logMode === mode, onClick: () => setLogMode(mode) }, label))),
           h('span', { 'data-bd-grow': '' }),
           st.feiyu?.active ? h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: () => controlRun('stop') }, '暂停会话') : null,
           st.bgBusy ? h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: async () => { setBusy('stop-bg'); try { const r = await jpost('/pet/stop', {}); if (!r?.ok) throw new Error(r?.error || '停止失败'); say('已请求停止后台任务', 'good') } catch (e) { say(String(e?.message ?? e), 'warn') } finally { setBusy('') } } }, '停止后台任务') : null),
-        logMode === 'events' ? settingLogCard() : basicCards[4]())
+        logMode === 'events' ? settingLogCard() : logMode === 'videos' ? videoHistoryCard() : basicCards[4]())
       const videoPage = () => h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'video' },
         h('div', { 'data-bd-pghead': '' }, icon('film'), h('div', {}, h('b', {}, '视频工作室'),
           h('p', {}, '视频制作、制作记录与本地成片。'))), pvCard())
@@ -4283,21 +4577,21 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       && a.status?.[0] === b.status?.[0] && a.status?.[1] === b.status?.[1] && a.status?.[2] === b.status?.[2]) : PetSettingsModal
 
     /* 🐾 桌宠本体：状态灯 / 拖拽 / 弹菜单 / 新开会话刷（B 流程）都在这里编排。
-     * 轮询只有一趟：useStatus(5000) 的 /status 拿全所有状态（feiyu 激活、bgBusy、
-     * petShow、loggedIn、models、config）—— 状态灯「5 秒刷新」的契约就靠它。 */
+     * /status 始终只有一趟：运行中或打开面板每 5 秒更新，收起且空闲每 30 秒，窗口隐藏时暂停。 */
     function PetRoot({ ctx }) {
-      const [st, setSt, fails] = useStatus(5000)
       const [pos, setPos] = React.useState(null)        // null = 还没从 localStorage/默认位初始化
       const [panel, setPanel] = React.useState(null)    // null | menu | status | settings（互斥）
       const [dragging, setDragging] = React.useState(false)
       const [sessBusy, setSessBusy] = React.useState(false)
+      const [st, setSt, fails] = useStatus(5000, false, Boolean(panel || sessBusy))
        const [settingsTab, setSettingsTab] = React.useState('run')
       const [settingsRunMode, setSettingsRunMode] = React.useState('session')
-      const [bubbles, setBubbles] = React.useState([])
       const [toasts, toast] = useToasts()
       const drag = React.useRef(null)
       const sessLock = React.useRef(false)              // 防双发（state 要等重渲染，连点两下会漏）
-      const hiddenRef = React.useRef(false)
+      const dragFrame = React.useRef(null)
+      const alive = React.useRef(true)
+      React.useEffect(() => { alive.current = true; return () => { alive.current = false; if (dragFrame.current !== null) cancelAnimationFrame(dragFrame.current) } }, [])
       const closeSettings = React.useRef(() => setPanel(null)).current
       const [preview, setPreview] = React.useState(null)
       const [reaction, setReaction] = React.useState(null)
@@ -4318,7 +4612,6 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         previewTimers.current.close = setTimeout(() => { setPreview(null); previewTimers.current.close = null }, 120)
       }
       const hidden = Boolean(st && st.petShow === false)
-      hiddenRef.current = hidden
       React.useEffect(() => {
         cancelPreviewTimers()
         if (panel !== 'menu' || hidden) setPreview(null)
@@ -4422,32 +4715,6 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       return () => clearTimeout(timer)
     }, [reaction])
 
-    /* 吐泡泡：隔 5~9 秒吐 1~2 个上浮消散；页面不可见或桌宠被藏时不吐（白画一场） */
-      React.useEffect(() => {
-        let dead = false
-        let seq = 0
-        let timer = null
-        const spawn = () => {
-          if (dead) return
-          if (!document.hidden && !hiddenRef.current) {
-            const n = Math.random() < 0.4 ? 2 : 1
-            const add = []
-            for (let i = 0; i < n; i++) {
-              const id = ++seq
-              add.push({
-                id, dx: 4 + Math.round(Math.random() * 20), s: 4 + Math.round(Math.random() * 4),
-                t: 2.8 + Math.random() * 1.4, d: i * 0.45,
-              })
-              setTimeout(() => { if (!dead) setBubbles((old) => old.filter((b) => b.id !== id)) }, 4600 + i * 500)
-            }
-            setBubbles((old) => old.concat(add).slice(-6))
-          }
-          timer = setTimeout(spawn, 5600 + Math.random() * 3400)
-        }
-        timer = setTimeout(spawn, 2400)
-        return () => { dead = true; if (timer) clearTimeout(timer) }
-      }, [])
-
       /* 🚀 B 流程：新开会话刷 —— /pet/session-new → openSession（防御式）→ /pet/start。
        * 失败逐级 toast（error 与 hint 都要说出来）；期间按钮 disabled + 转圈，绝不双发。 */
       const runNewSession = async () => {
@@ -4455,6 +4722,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         if (st?.toolScope?.checked && !st.toolScope.supported) { toast('当前 DSH 不支持会话工具隔离，无法启动会话运行。', 'warn'); return }
         sessLock.current = true
         setSessBusy(true)
+        toast('正在开会话，准备去刷视频…', 'info')
         try {
           let r1 = null
           try { r1 = await jpost('/pet/session-new', newSessionContext(ctx)) }
@@ -4463,16 +4731,18 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
             toast('创建会话失败：' + ((r1 && r1.error) || '未知原因') + (r1 && r1.hint ? '；' + r1.hint : '') + (r1?.sessionId ? '；已创建的会话仍保留：' + r1.sessionId : ''), 'warn')
             return
           }
-          /* 切过去看它刷：uiWorkspace 是宿主服务，可能没有/名字可能不同 ⇒ 全程防御式；
-           * 切不过去也不拦开刷 —— 会话照样开了，只是没自动跳过去。 */
-          let opened = false
+          // Start immediately after the server confirms permission inheritance. Slow UI navigation must not gate work.
+          const start = jpost('/pet/start', { mode: 'session', sessionId: r1.sessionId })
           try {
-            const ws = (typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null)
-            if (ws && typeof ws.openSession === 'function') { await ws.openSession(r1.sessionId); opened = true }
-          } catch { /* 切换会话失败不影响开刷 */ }
-          toast(opened ? '已开会话，鱼进去了' : '会话已创建（' + r1.sessionId + '），无法自动打开时可从侧栏进入。', opened ? 'good' : 'info')
+            const ws = typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null
+            if (ws && typeof ws.openSession === 'function') {
+              Promise.resolve(ws.openSession(r1.sessionId)).catch(() => {
+                if (alive.current) toast('会话已创建（' + r1.sessionId + '），可从侧栏打开。', 'info')
+              })
+            } else if (alive.current) toast('会话已创建（' + r1.sessionId + '），可从侧栏打开。', 'info')
+          } catch { if (alive.current) toast('会话已创建（' + r1.sessionId + '），可从侧栏打开。', 'info') }
           let r2 = null
-          try { r2 = await jpost('/pet/start', { mode: 'session', sessionId: r1.sessionId }) }
+          try { r2 = await start }
           catch (e) { toast('开刷没成：' + String(e?.message ?? e), 'warn'); return }
           if (!r2 || r2.ok === false) {
             toast('开刷没成：' + ((r2 && r2.error) || '未知原因') + (r2 && r2.hint ? ' —— ' + r2.hint : ''), 'warn')
@@ -4480,7 +4750,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           }
           toast('会话任务已启动。', 'good')
           setPanel(null)
-        } finally { sessLock.current = false; setSessBusy(false) }
+        } finally { sessLock.current = false; if (alive.current) setSessBusy(false) }
       }
 
       /* 🙈 藏起来：先乐观消失（不然要等 5 秒轮询），存失败再弹回来 */
@@ -4523,7 +4793,10 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         }
         if (d.moved) {
           d.last = petClamp({ x: d.ox + dx, y: d.oy + dy })
-          setPos(d.last)
+          if (dragFrame.current === null) dragFrame.current = requestAnimationFrame(() => {
+            dragFrame.current = null
+            if (alive.current && drag.current?.last) setPos(drag.current.last)
+          })
         }
       }
       const onUp = () => {
@@ -4531,7 +4804,9 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         drag.current = null
         if (!d) return
         if (d.moved) {
+          if (dragFrame.current !== null) { cancelAnimationFrame(dragFrame.current); dragFrame.current = null }
           setDragging(false)
+          if (d.last) setPos(d.last)
           petStore.set(PET_POS_KEY, d.last || { x: d.ox, y: d.oy })
         } else {
           setPanel((old) => (old ? null : 'menu'))   // 点一下：开/收菜单
@@ -4680,7 +4955,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           onPointerUp: onUp, onPointerCancel: onUp,
           onDoubleClick: onDbl, onContextMenu: onCtx,
         }, [
-          h(PetFish, { key: 'fish', aura, bubbles, title: auraTitle, reaction, reducedMotion }),
+          h(PetFish, { key: 'fish', aura, title: auraTitle, reaction, reducedMotion }),
           /* 🎨⭐ 心情/需要-你小灯：attention 时是急促的琥珀，平时按 soul 的心情换颜色 —— 纯显示层 */
           h('i', {
             'data-bd-pet-mood': '', 'data-mood': attention.length ? 'attention' : mood,

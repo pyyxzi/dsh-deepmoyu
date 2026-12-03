@@ -1,4 +1,6 @@
 import test from 'node:test'
+import { offlineMcpStarts } from './helpers/mcp-start.mjs'
+offlineMcpStarts(test)
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
@@ -6,6 +8,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { apply } from '../index.js'
 import { McpClient } from '../lib/mcp.mjs'
+import { createPromptFixture } from './helpers/prompt-fixture.mjs'
 
 const immediate = () => new Promise(resolve => setImmediate(resolve))
 const A = 'BV1234567890', B = 'BV1234567891', SPOILER = 'BV1234567892', OLD = 'BV1234567893', AVOID = 'BV1234567894'
@@ -20,7 +23,7 @@ test('real run wrappers freeze preferences, retain candidates across rounds, iso
   writeFileSync(join(home, 'config.json'), JSON.stringify({ idleChatter: false, learnAutoReview: false, reportLevel: 'off', pvAuto: false,
     autoComment: false, replyToComments: false, autoMoment: false, autoReplyDm: false, sessionModelId: '', sessionMinutes: 0,
     browseRecentDays: 7, browseSort: 'click', browseMinViews: 0, browseMinMinutes: 5, browseMaxMinutes: 30, browseAvoidKeywords: ['剧透'], keywords: ['科技'] }))
-  const events = new Map(), sections = new Map(), goalsByAgent = new Map(), cleanups = [], calls = []
+  const events = new Map(), prompts = createPromptFixture(), goalsByAgent = new Map(), cleanups = [], calls = []
   let handler, sequence = 0
   const agent = id => {
     const tools = new Map()
@@ -40,7 +43,7 @@ test('real run wrappers freeze preferences, retain candidates across rounds, iso
       if (key === 'dshHomePath') return (...parts) => join(root, ...parts)
       if (key === 'agents') return { list: () => agents, get: id => agents.find(row => row.id === id) }
       if (key === 'goals') return goals
-      if (key === 'systemPrompt') return { getSectionOrder: () => 600, section(spec) { sections.set(spec.name, spec); return () => sections.delete(spec.name) } }
+      if (key === 'systemPrompt') return prompts.service
     },
     tools: { register() { throw new Error('GLOBAL_TOOL_REGISTRATION_FORBIDDEN') } },
     on(name, fn) { const handlers = events.get(name) || []; handlers.push(fn); events.set(name, handlers); return () => events.set(name, handlers.filter(row => row !== fn)) },
@@ -72,7 +75,7 @@ test('real run wrappers freeze preferences, retain candidates across rounds, iso
     if (value && typeof value === 'object' && value.browse_progress) lastProgress.set(row.id, value.browse_progress)
     return value
   }
-  const prompt = row => String(sections.get('bili:dafeiyu').text({ agent: row }))
+  const prompt = row => prompts.render({ agent: row })
   const select = async (row, preset) => {
     row.session.header.agentPreset = preset
     row.session.log.push({ type: 'agent-preset/selected', data: { agentPreset: preset } })
