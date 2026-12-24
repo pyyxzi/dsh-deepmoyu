@@ -12,8 +12,8 @@ export const REQUIRED_RUNTIME = ['package.json', 'README.md', 'LICENSE', 'NOTICE
   'CHANGELOG.md', 'client.js', 'index.js', 'selfcheck.mjs', 'cordis.patch.yml', 'presets/deepmoyu.patch.yml',
   'prompts/duty.md', 'assets/pet/pet.png', 'assets/avatar/bust.png', 'assets/avatar/face.png', 'assets/avatar/fish.png',
   'lib/tool-scope.mjs', 'lib/pv.mjs', 'lib/pv.py', 'lib/pv_plan.py', 'lib/pv_cover.py', 'lib/pv_gsv.py',
-  'lib/asr.py', 'lib/favops.py', 'lib/pv_editorial.py', 'lib/pv_verify.py',
-  'vendor/bilibili-mcp/mcp_server.py', 'vendor/bilibili-mcp/runtime_guard.py',
+  'lib/platform-access.mjs', 'lib/task-control.mjs', 'lib/requirements-media.txt', 'lib/pv_editorial.py', 'lib/pv_verify.py',
+  'lib/asr.py', 'lib/favops.py', 'vendor/bilibili-mcp/mcp_server.py', 'vendor/bilibili-mcp/runtime_guard.py',
   'vendor/bilibili-mcp/requirements.txt', 'vendor/bilibili-mcp/requirements.in', 'vendor/bilibili-mcp/LICENSE',
   'marketplace/pyyxzi__dsh-deepmoyu.yml', 'docs/DEPLOYMENT.md', 'docs/RELEASING.md', 'docs/PRIVACY.md', 'docs/ASSETS.md']
 
@@ -22,8 +22,8 @@ export function forbidden(path) {
   return ['release', 'dist', 'coverage'].includes(parts[0])
     || parts.some(part => ['node_modules', '.git', '__pycache__', '.pytest_cache', '.qa-output', '.tmp',
       '.venv', '.venv-asr'].includes(part))
-    || /(?:^|\/)(?:\.npmrc|\.env(?:\..*)?|bili_credential\.json|config\.json|state\.json|feiyu\.json|token-ledger\.json|activity\.jsonl|pet-log\.jsonl|soul\.md|voice\.md|seen\.md|send-review\.json|learn\.json|jobs-tmp\.json)$/.test(path)
-    || /\.(?:pyc|pyo|sqlite(?:3)?(?:-wal|-shm)?|tgz|zip|pem|key)$/i.test(path)
+    || /(?:^|\/)(?:\.npmrc|\.env(?:\..*)?|bili_credential\.json|autonomy-control\.json|autonomy-worker\.json|social-worker\.json|inbox\.json|learning-pipeline\.json|relationships\.json|reply-history\.json|config\.json|state\.json|feiyu\.json|token-ledger\.json|activity\.jsonl|pet-log\.jsonl|soul\.md|voice\.md|seen\.md|send-review\.json|learn\.json|jobs-tmp\.json)$/.test(path)
+    || /\.(?:gz|pyc|pyo|sqlite(?:3)?(?:-wal|-shm)?|tgz|zip|pem|key)$/i.test(path)
 }
 
 export function parsePatch(file) {
@@ -100,6 +100,12 @@ export function validateManifest(pkg = manifest()) {
 
 export function validatePackFiles(files) {
   const paths = new Set(files.map(file => file.path))
+  // Some npm versions include a nested README even when only sibling files are listed.
+  for (const path of paths) {
+    if (path.startsWith('vendor/') && path !== 'vendor/bilibili-mcp/README.md') {
+      assert.ok(REQUIRED_RUNTIME.includes(path), 'Unexpected vendored file: ' + path)
+    }
+  }
   for (const file of REQUIRED_RUNTIME) assert.ok(paths.has(file), 'Not included by npm pack: ' + file)
   for (const file of paths) assert.ok(safeRelative(file) && !forbidden(file), 'Private/generated file would ship: ' + file)
   for (const file of paths) {

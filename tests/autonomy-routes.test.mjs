@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { McpClient } from '../lib/mcp.mjs'
 import { createInboxStore } from '../lib/inbox.mjs'
 import { createLearningPipeline } from '../lib/learning-pipeline.mjs'
@@ -23,7 +23,7 @@ const baseConfig = { reportLevel: 'off', journalEnabled: false, learningAutoColl
   backgroundModelId: 'fixture/background', learnReviewModelId: 'fixture/learning', stickerVisionModelId: 'fixture/vision',
   sendReview: true }
 
-async function fixture(config = {}, existingRoot = '') {
+async function fixture(config = {}, existingRoot = '', failOn = '') {
   const dir = existingRoot || join(root, 'case-' + ++sequence), home = join(dir, 'bili-duty')
   mkdirSync(home, { recursive: true })
   if (!existingRoot) {
@@ -47,6 +47,10 @@ async function fixture(config = {}, existingRoot = '') {
       assert.equal(typeof options.system, 'string'); assert.equal(options.systemPrompt, undefined)
       assert.deepEqual(options.tools, [])
       modelCalls.push({ request, options })
+      if (failOn && request.model === failOn) {
+        yield { type: 'finish', reason: { kind: 'error', failure: { code: 'model_not_found', statusCode: 404, message: 'SENSITIVE_FIXTURE' } } }
+        return
+      }
       const text = options.system.includes('提炼') ? '{"candidates":[]}' : '{"reply":"是逐格拍摄，每次移动一点再拍；先试小幅度，看看连续播放是否自然。"}'
       yield { type: 'text-delta', text }
       yield { type: 'usage', usage: { inputTokens: 40, outputTokens: 10, totalTokens: 50 } }
@@ -121,6 +125,67 @@ test('manual learning retry clears AUTH only for the selected model route and ac
     assert.equal(f.modelCalls.length, 1); assert.equal(f.modelCalls[0].request.model, 'learning')
     assert.deepEqual(f.state().backgroundRecovery, { unrelatedRoute: other })
     assert.equal(f.state().tokensTotal, 50)
+  } finally { f.close() }
+})
+
+test('learning model switch retries the failed sources without losing budget or changing other routes', async () => {
+  const f = await fixture({ learningAutoCollect: true, inboxAutoReply: false }, '', 'learning')
+  try {
+    const cfg = (await f.request('/status')).body.config
+    const pipeline = createLearningPipeline({ stateDir: f.home, getConfig: () => cfg })
+    pipeline.enqueue({ kind: 'subtitle', bvid: 'BV1234567890', text: '每移动一小格纸片，就拍摄一张照片，连续播放形成动画。' }); pipeline.dispose()
+    const run = model => f.request('/autonomy/tick', { task: 'learning', model })
+    const status = async () => (await f.request('/autonomy')).body.learning
+    const failure = await run('fixture/learning')
+    assert.equal(failure.body.ok, false)
+    assert.match(failure.body.error, /404/)
+    assert.doesNotMatch(JSON.stringify([failure.body, f.state(), await status()]), /SENSITIVE_FIXTURE/)
+    assert.equal((await status()).blocked, true)
+    assert.match((await status()).lastError, /404/)
+    const original = f.state().backgroundRecovery
+    for (const learnReviewModelId of [true, {}, null, 'no-provider', 'bad/model id', 'id/' + 'm'.repeat(200)]) {
+      assert.equal((await f.request('/config', { learnReviewModelId })).status, 400)
+    }
+    assert.equal(f.savedConfig().learnReviewModelId, 'fixture/learning')
+    const changed = await f.request('/config', { learnReviewModelId: 'other/new/model' })
+    assert.equal(changed.body.config.learnReviewModelId, 'other/new/model')
+    assert.equal(changed.body.config.backgroundModelId, 'fixture/background')
+    assert.equal((await status()).lastError, '')
+    assert.equal((await status()).model, 'other/new/model')
+    assert.equal((await status()).blocked, false)
+    assert.equal((await run('fixture/learning')).status, 409)
+    assert.equal(f.modelCalls.length, 1)
+    assert.equal((await run('other/new/model')).body.extraction.ok, true)
+    assert.deepEqual(f.modelCalls.map(({request:r}) => r.provider + '/' + r.model), ['fixture/learning', 'other/new/model'])
+    const next = await status()
+    assert.equal(next.queued, 0); assert.equal(next.completed, 1); assert.equal(next.todayBudget.calls, 2)
+    assert.equal(next.lastError, '')
+    assert.deepEqual(f.state().backgroundRecovery, original)
+    await f.request('/config', { learnReviewModelId: '' })
+    assert.equal((await status()).model, 'fixture/background')
+    assert.equal(f.modelCalls.length, 2)
+    await f.request('/config', { learningAutoCollect: false })
+    assert.equal(f.savedConfig().learningAutoCollect, false)
+    assert.equal(f.savedConfig().learnReviewModelId, '')
+  } finally { f.close() }
+})
+
+test('missing learning route and historic unknown errors show an action, without spending a request', async () => {
+  const f = await fixture({ backgroundModelId: '', learnReviewModelId: '', learningAutoCollect: true, inboxAutoReply: false })
+  try {
+    const cfg = (await f.request('/status')).body.config
+    assert.match((await f.request('/autonomy')).body.learning.lastError, /选择学习模型/)
+    assert.equal((await f.request('/autonomy/tick', { task: 'learning' })).status, 409)
+    await f.request('/config', { learnReviewModelId: 'fixture/a' })
+    const record = recordRuntimeFailure({}, runtimeConfigurationKey(cfg, 'fixture/a'), { code: 'UNKNOWN' })
+    record.errorDetail.message = 'SENSITIVE_FIXTURE'
+    f.setState({ ...f.state(), backgroundRecovery: { selected: record } })
+    const status = (await f.request('/autonomy')).body.learning
+    assert.equal(status.blocked, true)
+    assert.match(status.lastError, /更换学习模型/)
+    assert.doesNotMatch(status.lastError, /SENSITIVE_FIXTURE/)
+    assert.equal(status.todayBudget.calls, 0)
+    assert.equal(f.modelCalls.length, 0)
   } finally { f.close() }
 })
 

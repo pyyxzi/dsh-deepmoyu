@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { learnAdd, learnDecide } from '../lib/learn.mjs'
 
 test('pet routes isolate defaults, enforce session budgets and safely stop background', async () => {

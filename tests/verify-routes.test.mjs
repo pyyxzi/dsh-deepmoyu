@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { dayKey } from '../lib/state.mjs'
 
 test('verify route reports exact list evidence, keeps hidden results hidden and preserves damaged history', async () => {

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { root, manifest, npm } from './paths.mjs'
+import { REQUIRED_RUNTIME } from './check-manifest.mjs'
 
 const pkg = manifest()
 const artifact = join(root, 'release', `${pkg.name}-${pkg.version}.tgz`)
@@ -21,7 +22,7 @@ try {
   assert.equal(actual.version, pkg.version)
   assert.deepEqual(actual.scripts, { check: 'node selfcheck.mjs' }, 'Runtime tarball must not reference omitted development scripts')
   assert.equal(actual.devDependencies, undefined)
-  assert.ok(existsSync(join(installed, 'lib/tool-scope.mjs')))
+  for (const relative of REQUIRED_RUNTIME) assert.ok(existsSync(join(installed, relative)), 'Missing installed runtime file: ' + relative)
   assert.ok(!existsSync(join(installed, 'node_modules/react')), 'QA React must not be a runtime dependency')
   const temporary = join(sandbox, 'tmp')
   mkdirSync(temporary)

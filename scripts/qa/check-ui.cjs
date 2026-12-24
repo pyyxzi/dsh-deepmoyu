@@ -69,7 +69,7 @@ const MUTANTS = [
     'budget'],
   /* 🧱 布局/骨架：这几条护着 2026-10-19 那次布局修复 —— flex-wrap 收窄换行、卡片描边、
      blocked 相位的徽章（撞上限停下不能显示成「空闲」）。 */
-  ['删掉 flex-wrap（还原布局 bug）', (t) => t.replace('gap:10px;flex-wrap:wrap;}', 'gap:10px;}'), 'normal'],
+  ['删掉 flex-wrap（还原布局 bug）', (t) => t.replace(/(\[data-bd-row\]\{[^}]*?)flex-wrap:wrap;/, '$1'), 'normal'],
   ['卡片去掉 border', (t) => t.replace('border:1px solid var(--dsw-alias-border-l2,', 'outline:none;--x:'), 'normal'],
   ['撞上限停下徽章仍显示「空闲」（漏了 blocked 相位）',
     (t) => t.replace("['paused', 'blocked'].includes(f.goal.phase)", "['paused'].includes(f.goal.phase)"), 'blocked'],

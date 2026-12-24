@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 
 test('companion settings persist and status revisions change without starting or altering any browsing mode', async () => {
   const root = mkdtempSync(join(tmpdir(), 'fish-companion-')), home = join(root, 'bili-duty')

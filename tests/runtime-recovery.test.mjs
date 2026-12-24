@@ -52,3 +52,12 @@ test('leases renew across long runs and stale owners cannot release or renew a r
     assert.throws(() => b.acquire('job-d'))
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
+
+test('learning timeout is identifiable without rendering provider details', async () => {
+  const { runtimeFailure, learningFailureHint } = await import('../lib/runtime-recovery.mjs')
+  for (const error of [new Error('signal timed out'), new Error('CONTENT_TASK_TIMEOUT'), new DOMException('fixture_private', 'TimeoutError')]) {
+    assert.equal(runtimeFailure(error).code, 'TIMEOUT')
+    assert.match(learningFailureHint(error), /超时|45 秒/)
+    assert.doesNotMatch(learningFailureHint(error), /fixture_private|UNKNOWN/)
+  }
+})

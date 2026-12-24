@@ -16,6 +16,97 @@ const proposal = source => ({ evidenceId: source.id, kind: 'fact', text: '纸片
   quote: '每移动一次纸片就拍摄一张照片', confidence: 0.9, topicKey: '纸片动画拍摄方法' })
 const fixture = () => mkdtempSync(join(tmpdir(), 'deepmoyu-learning-pipeline-'))
 
+test('a full queue surfaces refusals, manually requeues only stalled items and never silently approves or drops evidence', async () => {
+  const dir = fixture(), file = join(dir, 'learning-pipeline.json'), events = []
+  let available = false, calls = 0
+  const pipeline = createLearningPipeline({ stateDir: dir, now: () => at, canProcess: () => available,
+    complete: async () => { calls++; return '{"candidates":[]}' }, onEvent: e => events.push(e) })
+  try {
+    const jobs = {}
+    for (let index = 0; index < 200; index++) {
+      const source = normalizeContentEvidence({ kind: 'subtitle', bvid: bv, at, text: '同一观察点的潮位记录 ' + index })
+      jobs[source.id] = { evidence: source, attempts: index < 10 ? 5 : 2, error: 'fixture', nextAt: at + 60000, addedAt: at }
+    }
+    const queue = { schema: 1, jobs, completed: { old: 123 }, budgets: { '2026-12-02': { calls: 1, reservedTokens: 1400 } } }
+    writeFileSync(file, JSON.stringify(queue))
+    assert.equal(pipeline.snapshot().full, true)
+    assert.equal(pipeline.snapshot().stalled, 10)
+    assert.equal(pipeline.enqueue(evidence()).reason, 'queue-full')
+    assert.equal(pipeline.enqueue(evidence()).reason, 'queue-full')
+    assert.equal(pipeline.snapshot().refusedSinceStart, 2)
+    assert.deepEqual(events.map(e => e.type), ['learning-full'])
+    assert.equal((await pipeline.tick({ force: true })).reason, 'model-blocked')
+    assert.equal(pipeline.retryStalled().reason, 'model-blocked')
+    assert.equal(readFileSync(file, 'utf8'), JSON.stringify(queue))
+    available = true
+    assert.equal(pipeline.retryStalled().requeued, 10)
+    assert.equal(pipeline.retryStalled().requeued, 0)
+    assert.equal(calls, 0)
+    const after = JSON.parse(readFileSync(file, 'utf8'))
+    assert.deepEqual(after.budgets, queue.budgets)
+    assert.deepEqual(after.completed, queue.completed)
+    for (const [key, before] of Object.entries(jobs)) {
+      const row = after.jobs[key]
+      if (before.attempts < 5) assert.deepEqual(row, before)
+      else {
+        assert.equal(row.attempts, 0)
+        assert.equal(row.nextAt, 0)
+        assert.deepEqual(row.evidence, before.evidence)
+        assert.equal(row.lastRetry.attempts, 5)
+      }
+    }
+    await pipeline.tick()
+    assert.equal(pipeline.snapshot().queued, 198)
+    assert.equal(pipeline.snapshot().full, false)
+    assert.equal(calls, 1)
+  } finally { pipeline.dispose(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('cancelled extraction releases only its own lease, keeps evidence and blocks late replies until explicitly restarted', async () => {
+  const dir = fixture(), source = evidence(), stateFile = join(dir, 'state.json'), queueFile = join(dir, 'learning-pipeline.json')
+  const calls = []
+  let release
+  const pipeline = createLearningPipeline({ stateDir: dir, now: () => at, complete: async request => {
+    calls.push(request)
+    if (!release) await new Promise(resolve => { release = resolve })
+    return JSON.stringify({ candidates: [proposal(source)] })
+  } })
+  try {
+    writeFileSync(stateFile, '{}')
+    pipeline.enqueue(source)
+    const current = pipeline.tick()
+    assert.equal(pipeline.retryStalled().reason, 'busy')
+    pipeline.cancelCurrent()
+    assert.equal(calls[0].signal.aborted, true)
+    assert.equal((await current).reason, 'cancelled')
+    const after = readFileSync(queueFile, 'utf8')
+    assert.equal(JSON.parse(after).lease, undefined)
+    assert.equal(JSON.parse(after).jobs[source.id].attempts, 0)
+    release(); await new Promise(resolve => setImmediate(resolve))
+    assert.equal(readFileSync(stateFile, 'utf8'), '{}')
+    assert.equal(readFileSync(queueFile, 'utf8'), after)
+    assert.equal((await pipeline.tick({ force: true })).extraction.added, 1)
+    assert.equal(calls.length, 2)
+  } finally { release?.(); pipeline.dispose(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('opening the model circuit after extraction leaves review pending and reserves no review budget', async () => {
+  const dir = fixture(), source = evidence(), calls = []
+  let ready = true
+  const pipeline = createLearningPipeline({ stateDir: dir, now: () => at, getConfig: () => ({ learnAutoReview: true }),
+    canProcess: () => ready, complete: async request => {
+      ready = false; calls.push(request.task)
+      return JSON.stringify({ candidates: [proposal(source)] })
+    } })
+  try {
+    pipeline.enqueue(source)
+    assert.equal((await pipeline.tick()).review.reason, 'model-blocked')
+    assert.deepEqual(calls, ['learning-extract'])
+    assert.deepEqual(pipeline.snapshot().todayBudget, { calls: 1, reservedTokens: 1400 })
+    assert.equal(Object.values(JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8')).learn.items)[0].state, 'pending')
+  } finally { pipeline.dispose(); rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('automatic extraction is grounded, deduplicated and independently reviewed without a browsing child', async () => {
   const dir = fixture(), source = evidence(), tasks = []
   try {

@@ -16,10 +16,28 @@ const group={run:'run',speech:'speech',learning:'learning',stickers:'learning',v
 const go=async(key)=>{await F.click(scope('#bd-tab-'+group[key]));const sub=scope('[data-bd-page-target='+key+']');if(sub)await F.click(sub);await F.waitFor(()=>scope('[data-bd-settings-page='+key+']'),key+' page');await F.wait(40)};
 const names=(node)=>node.getAttribute('aria-label')||node.getAttribute('title')||(node.getAttribute('aria-labelledby')||'').split(' ').map(id=>document.getElementById(id)?.textContent||'').join(' ').trim()||[...(node.labels||[])].map(label=>label.textContent).join(' ').trim()||(node.tagName==='BUTTON'?node.textContent.trim():'');
 check(modal?.getAttribute('aria-modal')==='true'&&names(modal),'Dialog has accessible name');
+const header=scope('[data-bd-settings-head]'), art=scope('[data-bd-coast]');
+check(header.scrollWidth<=header.clientWidth+1&&art&&art.getBoundingClientRect().width>0,'Coastal header stays inside its own row');
+check(getComputedStyle(modal).backdropFilter==='none','Workbench avoids backdrop blur');
+check([...modal.querySelectorAll('[data-bd-coast],[data-bd-vignette]')].every(el=>el.getAttribute('aria-hidden')==='true'&&getComputedStyle(el).pointerEvents==='none'&&!el.querySelector('image')),'Decorations are local, silent and click-through');
+const mask=modal.closest('[data-bd-pet-mask]');
+if(F.data.status.config.petReducedMotion)check(mask.hasAttribute('data-reduced-motion')&&getComputedStyle(modal).animationName==='none'&&getComputedStyle(scope('[data-bd-pet-tab]')).transitionDuration==='0s','Reduced motion preference reaches dialog and tabs');
+const luminance=rgb=>rgb.match(/[0-9.]+/g).slice(0,3).map(x=>Number(x)/255).reduce((sum,x,i)=>sum+[.2126,.7152,.0722][i]*(x<=.04045?x/12.92:((x+.055)/1.055)**2.4),0);
 for(const key of Object.keys(group)){
   await go(key);const page=scope('[data-bd-settings-page='+key+']');
   check(scope('[role=tab][aria-selected=true]')?.id==='bd-tab-'+group[key],key+' selected primary group');
   check(body.scrollWidth<=body.clientWidth+1,key+' content fits viewport',{width:body.clientWidth,scroll:body.scrollWidth});
+  if(key==='run'){
+    const launches=[...page.querySelectorAll('[data-bd-run-launch]')];
+    check(launches.length===2&&launches.every(el=>{
+      const title=el.querySelector('h2').getBoundingClientRect(),picture=el.querySelector('[data-bd-vignette]').getBoundingClientRect(),action=el.querySelector('[data-bd-launch-action]').getBoundingClientRect();
+      return title.right<=picture.left+1&&picture.bottom<=action.top&&action.bottom<=body.getBoundingClientRect().bottom+1;
+    }),'First-screen launch buttons stay below their separate illustrations');
+    for(const button of page.querySelectorAll('[data-bd-launch-action]:enabled')){
+      const style=getComputedStyle(button), fg=luminance(style.color),bg=luminance(style.backgroundColor);
+      check((Math.max(fg,bg)+.05)/(Math.min(fg,bg)+.05)>=4.5,'Launch button contrast '+button.dataset.bdLaunchAction);
+    }
+  }else check(!scope('[data-bd-vignette]'),key+' does not mount inactive launch artwork');
   const unnamed=[...page.querySelectorAll('input,textarea,select,button')].filter(node=>node.getClientRects().length&&!names(node));
   check(!unnamed.length,key+' controls have accessible names',unnamed.map(node=>node.outerHTML.slice(0,240)));
   const ids=[...modal.querySelectorAll('[id]')].map(node=>node.id);check(ids.length===new Set(ids).size,key+' has no duplicate IDs');
@@ -51,9 +69,11 @@ async function main() {
   const browser = await openChrome({ output })
   const results = []
   try {
-    for (const [name, width, height] of [['desktop', 1280, 900], ['mobile', 390, 844], ['short', 1000, 480]]) {
+    for (const [name, width, height] of [['desktop', 1280, 900], ['mobile', 390, 844], ['narrow', 320, 638], ['short', 1000, 480]]) {
       const file = path.join(output, name + '.html')
-      fs.writeFileSync(file, makeFixturePage({ clientSource, ...demoData(), tab: 'run', probe }))
+      const sample = demoData()
+      if (name === 'narrow') sample.status.config.petReducedMotion = true
+      fs.writeFileSync(file, makeFixturePage({ clientSource, ...sample, tab: 'run', probe }))
       await browser.size(width, height); await browser.navigate(file)
       await browser.until("document.title==='fixture done'", name + ' page matrix', 350)
       const result = await browser.driver.evaluate('JSON.parse(document.getElementById("fixture-result").textContent)')

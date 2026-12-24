@@ -2,6 +2,6 @@ url: https://github.com/pyyxzi/dsh-deepmoyu
 name: pyyxzi/dsh-deepmoyu
 category: fun
 description:
-  en: 'Let a pet whale girl browse Bilibili on her own: she picks videos, reads subtitles, posts comments and moments once you allow it, and writes daily digests with optional local video production.'
-  zh: '让桌宠鲸鱼娘自主刷 B站：自己搜片、读字幕原文，经你允许后发评论、发动态，并写日报、做视频。'
+  en: 'Read Bilibili subtitles with a whale companion in DSH. Choose a learning model, keep local notes, and control comments and messages separately.'
+  zh: '和 DSH 桌宠鲸鱼一起读 B 站字幕、留题回看，可单独选择学习模型，按需开启评论、回复和私信投递。'
 icon: https://raw.githubusercontent.com/pyyxzi/dsh-deepmoyu/main/assets/pet/pet.png

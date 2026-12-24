@@ -143,3 +143,31 @@ test('viewing preferences persist transactionally and malformed ranges do not ov
     assert.notEqual(before, readFileSync(join(home, 'config.json'), 'utf8'))
   })
 })
+
+test('restarting a migrated profile preserves explicit channels, independent controls and exact recipient', async () => {
+  await withHome(async ({ add, home, config }) => {
+    const file = join(home, 'config.json')
+    writeFileSync(file, JSON.stringify({ ...config(), _deepmoyuAutonomyVersion: 3, autoComment: true, autoMoment: true,
+      sendReview: true, replyToComments: true, dmMode: 'only', dmUid: '9999999999999999901', scheduleEnabled: true,
+      backgroundWindowStart: '20:00', backgroundWindowEnd: '03:00', persona: '保留个性' }))
+    const initial = add()
+    const get = async instance => (await instance.begin('/config', { method: 'GET' }).promise).body.config
+    const first = await get(initial)
+    assert.equal(first.autoComment, false)
+    assert.equal(first.autoMoment, false)
+    assert.equal(first.sendReview, true)
+    assert.equal(first.dmMode, 'off')
+    assert.equal(first.scheduleEnabled, false)
+    assert.equal(first.backgroundWindowStart, '')
+    assert.equal(config()._previousPlatformSettings.backgroundWindowStart, '20:00')
+    const selected = { autoComment: true, dmMode: 'both', inboxAutoReply: false, learningAutoCollect: false, journalEnabled: false }
+    assert.equal((await initial.begin('/config').finish(selected)).status, 200)
+    const second = await get(add())
+    for (const [key, value] of Object.entries(selected)) assert.equal(second[key], value, key)
+    assert.equal(second.replyToComments, false)
+    assert.equal(second.autoMoment, false)
+    assert.equal(second.persona, '保留个性')
+    assert.equal(second.dmUid, '9999999999999999901')
+    assert.equal(config()._previousPlatformSettings.dmMode, 'only')
+  })
+})

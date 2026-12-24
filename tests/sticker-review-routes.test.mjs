@@ -18,7 +18,7 @@ const webp = Buffer.from('UklGRh4AAABXRUJQVlA4TBEAAAAvAUAAAAdQnlIUr/+BiOh/AAA=',
 writeFileSync(join(builtin, '内置.webp'), webp)
 const priorBuiltin = process.env.DAFEIYU_STICKER_DIR
 process.env.DAFEIYU_STICKER_DIR = builtin
-const { apply } = await import('../index.js')
+const { apply } = await import('./helpers/simulated-host.mjs')
 const { McpClient } = await import('../lib/mcp.mjs')
 const flush = () => new Promise(resolve => setImmediate(resolve))
 let sequence = 0

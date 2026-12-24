@@ -15,7 +15,7 @@ test('status route exposes durable retrospective/recovery and revision invalidat
   const root = mkdtempSync(join(tmpdir(), 'fish-product-status-')), home = join(root, 'bili-duty')
   mkdirSync(home); mkdirSync(join(home, 'out'))
   const today = dayKey()
-  writeFileSync(join(home, 'config.json'), JSON.stringify({ learnAutoReview: false, backgroundWindowStart: '20:00', backgroundWindowEnd: '02:00' }))
+  writeFileSync(join(home, 'config.json'), JSON.stringify({ _platformSettingsVersion: 1, learnAutoReview: false, backgroundWindowStart: '20:00', backgroundWindowEnd: '02:00' }))
   writeFileSync(join(home, 'state.json'), JSON.stringify({ tokenDays: { [today]: 321 }, tokensTotal: 321, tokensToday: 321 }))
   writeFileSync(join(home, 'out', `${today}.md`), '### BV1abcdefghi - 路由里的真实主题\n一句理由\n')
   writeFileSync(join(home, 'token-ledger.json'), JSON.stringify({ version: 1, entries: [{ id: 'bg-failed', kind: 'background', label: '后台刷一轮', startedAt: new Date(Date.now() - 60_000).toISOString(), endedAt: new Date().toISOString(), stopReason: 'spawn-error', tokensUnknown: true }] }))

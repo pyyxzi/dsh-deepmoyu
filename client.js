@@ -69,13 +69,15 @@ window.__ModuleLoader__.load({
       error.sessionId = detail?.sessionId
       throw error
     }
-    /* ⏱ P3-38：所有 API 请求带 15s 超时 —— 后端卡死时请求不能永远挂着（挂住的 PATCH
-     *    会占住单飞挡板、挂住的轮询会一直 inFlight）。AbortSignal.timeout 在旧宿主上
-     *    可能不存在，缺了就退回无超时，行为跟以前一样；超时抛的是 DOMException
-     *    （name=TimeoutError，没有 .status），各调用方的 catch 原样兜住，释放逻辑不受影响。 */
-    const FETCH_TIMEOUT_MS = 15000
-    const fetchSignal = () => {
-      try { return AbortSignal.timeout(FETCH_TIMEOUT_MS) } catch { return undefined }
+    // Most endpoints return quickly. One learning tick waits for both extraction and review.
+    const FETCH_TIMEOUT_MS = 15000, LEARNING_TICK_TIMEOUT_MS = 135000
+    const fetchSignal = (ms = FETCH_TIMEOUT_MS) => {
+      try { return AbortSignal.timeout(ms) } catch { return undefined }
+    }
+    const requestError = (error, mutation = false) => {
+      const text = String(error?.message || error || '')
+      if (error?.name !== 'TimeoutError' && !/timed?\s*out|timeout/i.test(text)) return text
+      return mutation ? '等待操作结果超时，任务可能仍在处理。请先刷新状态，勿重复提交。' : '读取超时，请稍后刷新状态。'
     }
     const jget = async (p, signal) => {
       if (!signal) return asJson(await fetch(API + p, { credentials: 'same-origin', signal: fetchSignal() }))
@@ -92,7 +94,7 @@ window.__ModuleLoader__.load({
       credentials: 'same-origin',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body || {}),
-      signal: fetchSignal(),
+      signal: fetchSignal(p === '/autonomy/tick' && body?.task === 'learning' ? LEARNING_TICK_TIMEOUT_MS : FETCH_TIMEOUT_MS),
     }))
 
     const CSS = `
@@ -308,22 +310,22 @@ window.__ModuleLoader__.load({
   animation:bdPetBubble var(--t,3.4s) ease-out var(--d,0s) forwards;}
 @keyframes bdPetBubble{0%{opacity:0;transform:translate(0,0) scale(.5)}12%{opacity:.95}
   100%{opacity:0;transform:translate(var(--dx,10px),-48px) scale(1.3)}}
-/* ⭐ 弹出卡片（菜单/子面板共用）：毛玻璃、圆角、阴影、缩放进场；默认在鱼上方，
+/* ⭐ 弹出卡片（菜单/子面板共用）：不透明纸色、圆角、阴影、缩放进场；默认在鱼上方，
  *   鱼贴顶时翻到下方（data-flip）、贴右缘时右对齐（data-align）—— 都是 JS 算好挂属性。 */
-[data-bd-pet-card]{position:absolute;left:-4px;bottom:calc(100% + 14px);width:252px;border-radius:14px;
+[data-bd-pet-card]{position:absolute;--bd-card-width:min(252px,calc(100vw - 20px));width:var(--bd-card-width);box-sizing:border-box;max-height:var(--bd-card-height);
+  left:min(-4px,calc(100vw - var(--bd-pet-x) - var(--bd-card-width) - 4px));bottom:calc(100% + 14px);border-radius:14px;
   /* 📖 使用指南展开后内容可能高过 maxHeight（矮窗口）：纵向兜底可滚（内容放得下时不出滚动条），
      横向照旧裁掉；overscroll 别把滚动漏给页面。 */
   overflow:hidden auto;overscroll-behavior:contain;
-  background:rgba(16,28,40,.85);backdrop-filter:blur(16px) saturate(1.4);-webkit-backdrop-filter:blur(16px) saturate(1.4);
+  background:var(--bd-paper);
   border:1px solid rgba(255,255,255,.14);box-shadow:0 14px 44px rgba(2,12,22,.55),0 2px 8px rgba(2,12,22,.4);
   color:#e8f1f8;transform-origin:38px calc(100% + 14px);
   /* ⭐ 从鱼身上"鼓"出来：先轻微过冲再回弹（cubic-bezier 的第二段 >1 = 弹一下），
      比匀减速的 pop 更像一个气泡冒出来 —— 这是使用者要的"点击触发小气泡"的手感。 */
   animation:bdPetPop .22s cubic-bezier(.34,1.56,.64,1);}
-[data-bd-pet-card][data-wide]{width:316px;}
-/* ⭐ right:-4（2026-10-28）：鱼贴屏幕右缘时（box 右缘 = vw-6），right:-8 会让卡片静止时
- *   戳出视口 2px（右键菜单回归闸 top-right 场景真红过）——收成 -4 后贴缘也完整在屏内。 */
-[data-bd-pet][data-align="right"] [data-bd-pet-card]{left:auto;right:-4px;transform-origin:calc(100% - 38px) calc(100% + 14px);}
+[data-bd-pet-card][data-wide]{--bd-card-width:min(316px,calc(100vw - 20px));}
+/* A centered fish in a narrow split view may have insufficient room on either side. */
+[data-bd-pet][data-align="right"] [data-bd-pet-card]{left:auto;right:min(-4px,calc(var(--bd-pet-x) + 100% - var(--bd-card-width) - 4px));transform-origin:calc(100% - 38px) calc(100% + 14px);}
 [data-bd-pet][data-flip] [data-bd-pet-card]{bottom:auto;top:calc(100% + 14px);transform-origin:38px -14px;}
 [data-bd-pet][data-align="right"][data-flip] [data-bd-pet-card]{transform-origin:calc(100% - 38px) -14px;}
 /* 长出一小截再回弹：from 缩小 + 下移，中途 overshoot 交给 cubic-bezier 的 .34,1.56 那条曲线 */
@@ -340,21 +342,19 @@ window.__ModuleLoader__.load({
 [data-bd-pet-item] span{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px;}
 [data-bd-pet-item] span i{font-style:normal;font-size:10.5px;color:#8fabbf;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 [data-bd-pet-sep]{height:1px;margin:3px 8px;border:0;background:rgba(255,255,255,.09);}
-/* 📖 使用指南（2026-11-07 使用者要求）：菜单卡片最末尾的折叠块，默认收起 ——
- *   不挤占菜单高度；展开后列表自身限高滚动，卡片 maxHeight 裁不到内容。 */
-[data-bd-menu-guide]{border-top:1px solid rgba(255,255,255,.09);}
-/* 📖 2026-11-14 使用者反馈"太模糊"：正文 11px→12px、#a8c2d4→#c9dcea（毛玻璃暗底上更清楚），
- *   标题 13px 近白；列表限高 180→260，8 条不用滚动就能看完。 */
-[data-bd-menu-guide] summary{display:flex;align-items:center;gap:9px;padding:9px 12px;font-size:13px;cursor:pointer;list-style:none;color:#e8f1f8;}
+/* The menu has its own opaque surface. Keep the guide on that surface in both host themes. */
+[data-bd-menu-guide]{border-top:1px solid #d1dfd5;background:#fffef9;color:#284544;}
+[data-bd-menu-guide] summary{display:flex;align-items:center;gap:10px;padding:11px 14px;font-size:13px;font-weight:600;cursor:pointer;list-style:none;color:#1b574e;}
 [data-bd-menu-guide] summary::-webkit-details-marker{display:none;}
-[data-bd-menu-guide] summary:hover{background:rgba(125,211,252,.13);}
+[data-bd-menu-guide] summary:hover,[data-bd-menu-guide][open] summary{background:#e7f1eb;}
+[data-bd-menu-guide] summary:focus-visible{outline-offset:-3px;}
 [data-bd-menu-guide] summary svg{flex:none;font-size:15px;width:20px;height:20px;}
-[data-bd-menu-guide] summary::after{content:'▸';margin-left:auto;color:#7fa0b5;font-size:10px;transition:transform .16s ease;}
+[data-bd-menu-guide] summary::after{content:'▸';margin-left:auto;color:currentColor;font-size:12px;}
 [data-bd-menu-guide][open] summary::after{transform:rotate(90deg);}
-[data-bd-menu-guide] ul{margin:0;padding:2px 12px 10px;max-height:260px;overflow:auto;display:flex;flex-direction:column;gap:6px;
-  font-size:12px;line-height:1.6;color:#c9dcea;}
-[data-bd-menu-guide] li{list-style:none;}
-[data-bd-menu-guide] li b{color:#fff;font-weight:600;}
+[data-bd-menu-guide] ul{margin:0;padding:2px 15px 8px;font-size:13px;line-height:1.8;color:#284544;}
+[data-bd-menu-guide] li{margin:0;list-style:none;padding:9px 0;color:inherit;overflow-wrap:anywhere;}
+[data-bd-menu-guide] li+li{border-top:1px solid #d7e6dc;}
+[data-bd-menu-guide] li b{display:block;margin-bottom:2px;color:#17483f;font-weight:700;}
 [data-bd-pet-spin]{flex:none;width:12px;height:12px;border-radius:50%;display:inline-block;
   border:2px solid rgba(125,211,252,.3);border-top-color:#7dd3fc;animation:bdPetSpin .7s linear infinite;}
 @keyframes bdPetSpin{to{transform:rotate(360deg)}}
@@ -378,26 +378,13 @@ window.__ModuleLoader__.load({
 [data-bd-pet-kv] + [data-bd-pet-kv]{border-top:1px solid rgba(255,255,255,.06);}
 [data-bd-pet-kv] span{flex:none;width:92px;color:#8fabbf;}
 [data-bd-pet-kv] b{flex:1;min-width:0;font-weight:600;word-break:break-all;color:#e8f1f8;}
-/* ⚙️ 设置大弹窗：居中、毛玻璃、顶部 tab；卡片网格里的卡沿用 [data-bd-sec] */
-[data-bd-pet-mask]{position:fixed;inset:0;background:rgba(4,12,20,.48);backdrop-filter:blur(3px);
-  display:flex;align-items:center;justify-content:center;animation:bdPetFade .16s ease-out;}
+/* 设置浮层位于桌宠树下，固定到视口。 */
+[data-bd-pet-mask]{backdrop-filter:none;position:fixed;inset:0;display:flex;align-items:center;justify-content:center;animation:bdPetFade .16s ease-out;}
 @keyframes bdPetFade{from{opacity:0}to{opacity:1}}
-[data-bd-pet-modal]{width:min(880px,92vw);height:min(640px,86vh);display:flex;flex-direction:column;overflow:hidden;
-  border-radius:18px;background:rgba(15,27,39,.94);backdrop-filter:blur(20px) saturate(1.4);
-  border:1px solid rgba(255,255,255,.15);box-shadow:0 26px 80px rgba(0,0,0,.55);color:#e8f1f8;
-  animation:bdPetPop .18s ease-out;transform-origin:50% 50%;}
-[data-bd-pet-tabs]{display:flex;align-items:center;gap:2px;padding:8px 10px 0;
-  border-bottom:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.02);}
-[data-bd-pet-tab]{padding:8px 14px;border:0;background:none;color:#9db8c8;font:inherit;font-size:12.5px;cursor:pointer;
-  border-radius:9px 9px 0 0;}
-[data-bd-pet-tab]:hover{color:#e8f1f8;}
-[data-bd-pet-tab][data-on]{color:#fff;background:rgba(125,211,252,.15);box-shadow:inset 0 -2px 0 #38bdf8;}
-[data-bd-pet-close]{margin-left:auto;width:30px;height:30px;border-radius:8px;border:0;cursor:pointer;
-  background:rgba(255,255,255,.06);color:#cfe3f0;font-size:13px;}
-[data-bd-pet-close]:hover{background:rgba(248,113,113,.2);color:#fca5a5;}
-[data-bd-pet-body]{flex:1;overflow:auto;padding:14px 16px;}
+[data-bd-pet-modal]{display:flex;flex-direction:column;overflow:hidden;backdrop-filter:none;}
+[data-bd-pet-tab],[data-bd-pet-close]{border:0;background:none;font:inherit;cursor:pointer;}
+[data-bd-pet-body]{flex:1;overflow:auto;}
 [data-bd-pet-grid]{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:13px;align-items:start;}
-[data-bd-pet-grid] > [data-bd-sec]{background:rgba(128,128,128,.07);}
 /* tab⑤「全部设置」：整页内容塞进弹窗。收掉它自己的外框宽度上限与左右内边距，
    让卡片沿用弹窗那套 auto-fill 栅格（两块卡并排，窄屏自动单列）。 */
 [data-bd-allpage]{max-width:none;}
@@ -459,15 +446,6 @@ window.__ModuleLoader__.load({
 [data-bd-page] [data-bd-actline][data-kind="call"] span,[data-bd-allpage] [data-bd-actline][data-kind="call"] span{color:var(--bd-fg-2);}
 [data-bd-page] [data-bd-kpi] span,[data-bd-allpage] [data-bd-kpi] span{color:var(--bd-fg-3);}
 [data-bd-page] [data-bd-kpi] b,[data-bd-allpage] [data-bd-kpi] b{color:var(--bd-fg);}
-/* 弹窗壳：底色压深一档、边框挑成天蓝，跟卡片同一族 */
-[data-bd-pet-modal]{background:linear-gradient(175deg,rgba(11,26,38,.97),rgba(7,18,28,.98));
-  border-color:rgba(125,211,252,.22);color:#eaf6ff;}
-[data-bd-pet-tabs]{background:rgba(125,211,252,.05);border-bottom-color:rgba(125,211,252,.16);}
-[data-bd-pet-tab]{color:#9ec0d4;}
-[data-bd-pet-tab]:hover{color:#eaf6ff;background:rgba(125,211,252,.08);}
-[data-bd-pet-tab][data-on]{color:#eaf6ff;background:rgba(125,211,252,.16);box-shadow:inset 0 -2px 0 #38bdf8;}
-[data-bd-pet-close]{background:rgba(125,211,252,.1);color:#bfdceb;}
-[data-bd-pet-close]:hover{background:rgba(248,113,113,.24);color:#ffc9c9;}
 /* 分页标题（新五页每页顶上那一行：小图标 + 页名 + 一句说明） */
 [data-bd-pghead]{display:flex;align-items:center;gap:9px;margin:0 0 2px;padding:0 2px;}
 [data-bd-pghead] b{font-size:13.5px;font-weight:600;color:#eaf6ff;letter-spacing:.01em;}
@@ -485,39 +463,35 @@ window.__ModuleLoader__.load({
 [data-bd-pet-item] [data-bd-ico]{align-self:center;}
 /* 桌宠浮层自带颜色变量，宿主切换主题不会改变文字对比度。 */
 [data-bd-pet-modal],[data-bd-pet-card]{
-  --bd-fg:#163b55;--bd-fg-2:#365b75;--bd-fg-3:#4b6c83;
-  --bd-line:#b8d7e9;--bd-line-soft:#d5e6f0;--bd-accent:#0879b1;
-  --dsw-alias-label-primary:#163b55;--dsw-alias-label-secondary:#365b75;--dsw-alias-label-tertiary:#4b6c83;
-  --dsw-alias-border-l2:#c3ddea;--dsw-alias-bg-overlay:rgba(255,255,255,.7);
-  --dsw-alias-interactive-bg-hover:#d5edf9;color:var(--bd-fg);color-scheme:light;
-  font-family:'Microsoft YaHei UI','Microsoft YaHei','Segoe UI',sans-serif;
+  --bd-fg:#203f42;--bd-fg-2:#39575a;--bd-fg-3:#4f686b;
+  --bd-line:#c0d2ce;--bd-line-soft:#dae5df;--bd-accent:#276b62;
+  --bd-paper:#fffefa;--bd-tint:#e9f3ef;--bd-shadow:0 3px 12px #294d4307,0 1px 2px #294d4305;
+  --bd-display:Georgia,'Source Han Serif SC','Noto Serif SC','Songti SC','STSong','SimSun',serif;
+  --dsw-alias-label-primary:var(--bd-fg);--dsw-alias-label-secondary:var(--bd-fg-2);--dsw-alias-label-tertiary:var(--bd-fg-3);
+  --dsw-alias-border-l2:var(--bd-line-soft);--dsw-alias-bg-overlay:#fffc;
+  --dsw-alias-interactive-bg-hover:var(--bd-tint);color:var(--bd-fg);color-scheme:light;
+  font-family:'Segoe UI Variable Text','PingFang SC','Microsoft YaHei UI','Noto Sans CJK SC',sans-serif;
+  font-size:13px;line-height:1.6;accent-color:var(--bd-accent);
 }
-[data-bd-pet-mask]{background:rgba(24,56,76,.28);backdrop-filter:none;padding:14px;box-sizing:border-box;}
-[data-bd-pet-modal]{width:min(1000px,100%);height:min(820px,calc(100dvh - 40px));max-height:100%;
-  background:#fafbf8;border:1px solid #c5d8e0;
-  box-shadow:0 24px 80px rgba(16,58,87,.2);
-  border-radius:18px;animation:bdSettingsIn .2s ease-out;box-sizing:border-box;}
-@keyframes bdSettingsIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
-[data-bd-settings-head]{display:flex;align-items:center;gap:13px;padding:21px 28px 16px;flex:none;}
-[data-bd-settings-mark]{display:grid;place-items:center;width:38px;height:38px;flex:none;border-radius:50%;background:#e8f0f3;border:1px solid #d3e2e8;}
+[data-bd-pet-mask]{background:rgba(28,54,54,.24);padding:14px;box-sizing:border-box;}
+[data-bd-pet-modal]{width:min(1120px,100%);height:min(864px,calc(100dvh - 36px));max-height:100%;box-sizing:border-box;
+  background:#f8f8f3;border:1px solid #fffdf6;box-shadow:0 26px 84px #142d3436,0 4px 16px #142d3412;
+  border-radius:23px;animation:bdSettingsIn .21s ease-out;}
+@keyframes bdSettingsIn{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}
+[data-bd-settings-head]{position:relative;isolation:isolate;overflow:hidden;display:flex;align-items:center;gap:15px;padding:14px 26px;flex:none;border-bottom:1px solid var(--bd-line-soft);background:linear-gradient(105deg,#fffef9 24%,#f7f6eb 60%,#e1eeeb);}
+[data-bd-coast]{position:absolute;right:0;bottom:0;height:100%;width:auto;pointer-events:none;z-index:-1;mask-image:linear-gradient(90deg,transparent,#000 26%);}
+[data-bd-settings-mark]{width:45px;height:45px;flex:none;border-radius:50%;background:#e3efed;border:2px solid #fffefa;box-shadow:0 0 0 1px #d6ded7,0 3px 9px #314b4b18;}
 [data-bd-settings-title]{min-width:0;flex:1;}
-[data-bd-settings-title] b{font-size:16px;letter-spacing:.03em;color:#163b55;}
-[data-bd-settings-title] p{margin:2px 0 0;font-size:10.5px;color:#4b6c83;line-height:1.45;}
-[data-bd-pet-close]{margin-left:auto;flex:none;width:32px;height:32px;display:grid;place-items:center;
-  color:#365b75;background:#d7edf9;border:1px solid #bedceb;font-size:19px;}
-[data-bd-pet-close]:hover{background:#fae1df;color:#973e39;}
-[data-bd-pet-tabs]{padding:0 28px;gap:12px;background:transparent;flex:none;overflow-x:auto;scrollbar-width:thin;
-  border-bottom:1px solid #d3e0e5;}
-[data-bd-pet-tab]{display:flex;align-items:center;justify-content:center;white-space:nowrap;
-  flex:none;padding:12px 4px;color:#657e89;font-size:12px;border-radius:0;
-  transition:color .15s ease,background .15s ease;}
-[data-bd-pet-tab]:hover{color:#1a607d;background:#f1f6f7;}
-[data-bd-pet-tab][data-on]{color:#1a607d;background:transparent;box-shadow:inset 0 -2px 0 #367b96;font-weight:600;}
-[data-bd-pet-body]{min-height:0;padding:25px 28px 28px;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#b8cdd7 transparent;}
-[data-bd-page-content]{display:flex;flex-direction:column;gap:22px;min-width:0;}
-[data-bd-pghead]{padding:0 1px 2px;align-items:flex-start;gap:8px;}
-[data-bd-pghead] b{color:#224b5d;font-size:17px;font-weight:600;}
-[data-bd-pghead] p{color:#526d79;font-size:12px;line-height:1.7;margin:6px 0 0;}
+[data-bd-settings-title] b{font:600 25px/1.18 var(--bd-display);letter-spacing:.015em;color:#214e4a;}
+[data-bd-settings-title] p{margin:3px 0 0;font-size:12px;letter-spacing:.16em;color:#486761;line-height:1.4;}
+[data-bd-pet-close]{margin-left:auto;flex:none;width:34px;height:34px;display:grid;place-items:center;border-radius:50%;color:#395854;background:#fffef9;border:1px solid #d5e3dc;font:22px/1 'Segoe UI',sans-serif;box-shadow:var(--bd-shadow);}
+[data-bd-pet-close]:hover{background:#ffede6;color:#933d33;}
+[data-bd-pet-body]{padding:23px 30px 30px;min-height:0;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#b7cdc6 transparent;scroll-behavior:auto;overflow-wrap:anywhere;}
+[data-bd-page-content]{display:flex;flex-direction:column;gap:18px;min-width:0;}
+[data-bd-pghead]{margin:0;padding:0;}
+[data-bd-pghead] b{display:flex;align-items:center;gap:13px;font:700 25px/1.38 var(--bd-display);letter-spacing:.055em;color:var(--bd-fg);}
+[data-bd-pghead] b::after{content:'';width:44px;height:1px;background:linear-gradient(90deg,#bd935a,transparent);}
+[data-bd-pghead] p{color:var(--bd-fg-3);font-size:13px;line-height:1.65;margin:4px 0 0;}
 [data-bd-today]{display:flex;flex-direction:column;gap:18px;}
 [data-bd-today-hero]{display:flex;align-items:center;justify-content:space-between;gap:18px;min-height:154px;padding:22px 24px;border:1px solid #d9e7ee;border-radius:16px;overflow:hidden;background:linear-gradient(135deg,#fffdf9 0%,#f4f9fb 62%,#edf4ff 100%);box-shadow:0 12px 30px rgba(65,111,131,.08);}
 [data-bd-today-hero-copy]{min-width:0;}
@@ -592,51 +566,54 @@ window.__ModuleLoader__.load({
 [data-bd-pet-grid],[data-bd-grid2]{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;min-width:0;}
 [data-bd-page-content]>[data-bd-pet-grid],[data-bd-pet-body]>[data-bd-pet-grid]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start;}
 [data-bd-stack]{display:flex;flex-direction:column;gap:18px;min-width:0;}
-[data-bd-pet-modal] [data-bd-sec]{min-width:0;padding:21px 22px;gap:14px;border:1px solid #d8e4e8;border-radius:12px;
-  background:#fffefb;box-shadow:none;color:#244a5e;}
-[data-bd-pet-modal] [data-bd-sec]:hover{border-color:#bfd5df;box-shadow:none;}
+[data-bd-pet-modal] [data-bd-sec]{min-width:0;padding:20px 22px;gap:14px;border:1px solid var(--bd-line-soft);border-radius:16px;
+  background:var(--bd-paper);box-shadow:var(--bd-shadow);color:var(--bd-fg);}
 [data-bd-pet-modal] [data-bd-sec][data-bd-span]{grid-column:1/-1;}
-[data-bd-pet-modal] [data-bd-h]{color:#4b6c83;gap:8px;letter-spacing:.02em;flex-wrap:wrap;font-size:12px;}
-[data-bd-pet-modal] [data-bd-h] b{color:#163b55;font-size:13px;}
-[data-bd-pet-modal] [data-bd-label]{color:#21485f;font-size:12px;line-height:1.5;}
+[data-bd-pet-modal] [data-bd-h]{color:var(--bd-fg-3);gap:9px;letter-spacing:.02em;flex-wrap:wrap;font-size:12px;}
+[data-bd-pet-modal] [data-bd-h] b{color:var(--bd-fg);font-size:15px;font-weight:600;letter-spacing:.025em;}
+[data-bd-pet-modal] [data-bd-h]>[data-bd-ico],[data-bd-pet-modal] [data-bd-settings-head]>[data-bd-ico]{display:block;color:var(--bd-accent);width:18px;height:18px;}
+[data-bd-pet-modal] [data-bd-label]{color:#294949;font-size:13px;font-weight:500;line-height:1.55;}
 [data-bd-pet-modal] [data-bd-note],[data-bd-pet-modal] [data-bd-kv],
-[data-bd-pet-modal] [data-bd-empty],[data-bd-pet-modal] [data-bd-kpi] span{color:#4b6c83;line-height:1.55;font-size:11px;}
-[data-bd-pet-modal] [data-bd-input],[data-bd-pet-card] [data-bd-input]{color:#244a5e;background:#fffefc;border:1px solid #c4d7df;
-  padding:8px 10px;max-width:100%;min-width:0;font-size:12px;line-height:1.6;border-radius:8px;
+[data-bd-pet-modal] [data-bd-empty],[data-bd-pet-modal] [data-bd-kpi] span{color:var(--bd-fg-3);line-height:1.7;font-size:12px;}
+[data-bd-pet-modal] [data-bd-input],[data-bd-pet-card] [data-bd-input]{color:var(--bd-fg);background:#fcfdfb;border:1px solid var(--bd-line);
+  padding:8px 11px;max-width:100%;min-width:0;font-size:13px;line-height:1.6;border-radius:10px;
   transition:border-color .15s ease,box-shadow .15s ease;}
-[data-bd-pet-modal] [data-bd-input]::placeholder{color:#5a778b;}
-[data-bd-pet-modal] [data-bd-input]:focus,[data-bd-pet-card] [data-bd-input]:focus{border-color:#238fc5;outline:2px solid rgba(35,143,197,.16);outline-offset:1px;}
-[data-bd-pet-modal] [data-bd-field]{gap:4px;}
+[data-bd-pet-modal] [data-bd-input]::placeholder{color:#5d7474;}
+[data-bd-pet-modal] [data-bd-input]:hover:not(:disabled){border-color:#86ada3;}
+[data-bd-pet-modal] [data-bd-input]:focus,[data-bd-pet-card] [data-bd-input]:focus{border-color:var(--bd-accent);outline:2px solid #8bbdaf;outline-offset:1px;background:white;}
+[data-bd-pet-modal] [data-bd-field]{gap:5px;}
 [data-bd-pet-modal] textarea{resize:vertical;}
 [data-bd-pet-modal] [data-bd-btn],[data-bd-pet-card] [data-bd-btn]{display:inline-flex;align-items:center;justify-content:center;gap:6px;
-  color:#345e71;background:#f7faf9;border:1px solid #c5d8df;line-height:1.5;font-size:12px;max-width:100%;
-  border-radius:8px;padding:8px 13px;
-  transition:background .16s ease,border-color .16s ease;}
-[data-bd-pet-modal] [data-bd-btn]:hover:not(:disabled),[data-bd-pet-card] [data-bd-btn]:hover:not(:disabled){
-  background:#eaf2f5;border-color:#94bacb;box-shadow:none;transform:none;}
-[data-bd-pet-modal] [data-bd-btn]:active:not(:disabled),[data-bd-pet-card] [data-bd-btn]:active:not(:disabled){
-  transform:translateY(1px);box-shadow:none;}
+  color:#285d58;background:#fff;border:1px solid var(--bd-line);line-height:1.5;font-size:13px;max-width:100%;
+  border-radius:10px;padding:8px 14px;transition:background-color .16s ease,border-color .16s ease,box-shadow .16s ease;}
+[data-bd-pet-modal] [data-bd-btn][data-sm]{padding:6px 11px;font-size:12px;}
+[data-bd-pet-modal] [data-bd-btn]:hover:not(:disabled),[data-bd-pet-card] [data-bd-btn]:hover:not(:disabled){background:var(--bd-tint);border-color:#93b8ad;}
 [data-bd-pet-modal] [data-bd-btn][data-primary],[data-bd-pet-card] [data-bd-btn][data-primary]{
-  background:#276f8b;color:#fff;border-color:#276f8b;font-weight:600;box-shadow:none;}
+  background:var(--bd-action,var(--bd-accent));color:#fff;border-color:transparent;font-weight:600;box-shadow:0 2px 5px #1c484117;}
 [data-bd-pet-modal] [data-bd-btn][data-primary]:hover:not(:disabled),[data-bd-pet-card] [data-bd-btn][data-primary]:hover:not(:disabled){
-  background:#1c5c77;border-color:#1c5c77;box-shadow:none;transform:none;}
-[data-bd-pet-modal] [data-bd-btn][data-primary]:active:not(:disabled),[data-bd-pet-card] [data-bd-btn][data-primary]:active:not(:disabled){
-  transform:translateY(1px);box-shadow:none;}
-[data-bd-pet-modal] [data-bd-btn][data-primary] [data-bd-ico]{color:#fff;background:transparent;}
-[data-bd-pet-modal] [data-bd-msg]{background:#dceffb;color:#24536e;border:1px solid #b9d8eb;}
-[data-bd-pet-modal] [data-bd-msg][data-warn]{background:#fff2da;border-color:#e8c98f;color:#805311;}
-[data-bd-pet-modal] [data-bd-msg][data-good]{background:#edf4ff;border-color:#bfd3ed;color:#355a85;}
-[data-bd-pet-modal] [data-bd-badge],[data-bd-pet-card] [data-bd-pet-badge]{background:#e1f0f9;color:#365b75;}
-[data-bd-pet-modal] [data-bd-badge][data-live],[data-bd-pet-card] [data-bd-pet-badge][data-live]{background:#e5efff;color:#355a85;}
-[data-bd-pet-modal] [data-bd-badge][data-warn],[data-bd-pet-card] [data-bd-pet-badge][data-warn]{background:#fff0d6;color:#805311;}
-[data-bd-pet-modal] [data-bd-pre]{color:#365b75;background:#edf6fc;border:1px solid #d2e5f0;}
-[data-bd-pet-modal] [data-bd-sub]{border-color:#cbdde4;margin-left:3px;padding-left:14px;gap:12px;}
-[data-bd-pet-modal] [data-bd-sub]>[data-bd-row]{border-bottom-color:#e0e9ec;padding:7px 0;}
-[data-bd-pet-modal] [data-bd-sw]{background:#b3c8d1;transition:background .18s ease;}
-[data-bd-pet-modal] [data-bd-sw][data-on]{background:#347c98;box-shadow:none;}
-[data-bd-pet-modal] [data-bd-readout]{background:#e4f3fc;border-color:#bcddee;}
-[data-bd-pet-modal] [data-bd-readout] b,[data-bd-pet-modal] [data-bd-kpi] b{color:#163b55;}
-[data-bd-pet-modal] [data-bd-readout] span{color:#4b6c83;}
+  background:var(--bd-action-hover,#1c564d);border-color:transparent;box-shadow:0 3px 9px #1c484125;}
+[data-bd-pet-modal] [data-bd-btn]:disabled{opacity:1;color:#617371;background:#ecf0ed;border-color:#dce4df;box-shadow:none;cursor:not-allowed;}
+[data-bd-pet-modal] [data-bd-msg]{background:#edf4f8;color:#305671;border:1px solid #c9dde8;padding:10px 13px;font-size:12px;line-height:1.7;border-radius:10px;}
+[data-bd-pet-modal] [data-bd-msg][data-warn]{background:#fff4e2;border-color:#ebd6b4;color:#814811;}
+[data-bd-pet-modal] [data-bd-msg][data-good]{background:var(--bd-tint);border-color:#bcdace;color:#276753;}
+[data-bd-pet-modal] [data-bd-msg]>[data-bd-btn]{margin:4px 0 4px 10px;max-width:calc(100% - 10px);}
+[data-bd-pet-modal] [data-bd-badge],[data-bd-pet-card] [data-bd-pet-badge]{background:#e8eeec;color:#456160;border-radius:8px;padding:3px 8px;font-size:11px;line-height:1.5;}
+[data-bd-pet-modal] [data-bd-badge][data-live],[data-bd-pet-card] [data-bd-pet-badge][data-live]{background:#d4eee1;color:#24604e;}
+[data-bd-pet-modal] [data-bd-badge][data-warn],[data-bd-pet-card] [data-bd-pet-badge][data-warn]{background:#ffeed6;color:#834810;}
+[data-bd-pet-modal] [data-bd-badge][data-live]::before,[data-bd-learning-control] b::before{content:'';display:inline-block;vertical-align:middle;margin-right:6px;width:6px;height:6px;border-radius:50%;background:currentColor;}
+[data-bd-pet-modal] [data-bd-pre]{color:var(--bd-fg-2);background:#f4f7f5;border:1px solid var(--bd-line-soft);}
+[data-bd-pet-modal] [data-bd-sub]{border-color:#cadfd6;margin-left:3px;padding-left:14px;gap:12px;}
+[data-bd-pet-modal] [data-bd-sub]>[data-bd-row]{border-bottom-color:var(--bd-line-soft);padding:7px 0;}
+[data-bd-pet-modal] [data-bd-sw]{background:#93aaa6;transition:background .18s ease;}
+[data-bd-pet-modal] [data-bd-sw][data-on]{background:#327b6c;box-shadow:none;}
+[data-bd-pet-modal] [data-bd-readout]{background:#edf4f0;border-color:var(--bd-line-soft);padding:13px;grid-template-columns:repeat(3,minmax(0,1fr));text-align:center;}
+[data-bd-pet-modal] [data-bd-readout]>div+div{border-left:1px solid #d4e2dc;}
+[data-bd-pet-modal] [data-bd-readout] b,[data-bd-pet-modal] [data-bd-kpi] b{color:#214f49;font-size:15px;}
+[data-bd-pet-modal] [data-bd-readout] span{color:var(--bd-fg-3);font-size:11px;}
+[data-bd-run-state]>[data-bd-badge]{align-self:flex-start;}
+[data-bd-pet-modal] [data-bd-run-state-note][role=alert]{color:#82471e;}
+[data-bd-persona-card] textarea[data-bd-input]{background:#fbfcf8;padding:13px 15px;line-height:1.8;}
+[data-bd-persona-card]>[data-bd-note]+[data-bd-note]{margin-top:-8px;}
 [data-bd-pet-modal] [data-bd-source] a{color:#086eaa;}
 [data-bd-pet-modal] [data-bd-example]{background:#eef8fd;color:#365b75;border-color:#328ec2;}
 [data-bd-pet-modal] [data-bd-qr] img{box-sizing:border-box;width:160px;height:160px;object-fit:contain;}
@@ -649,8 +626,8 @@ window.__ModuleLoader__.load({
 [data-bd-pet-modal] [data-bd-logrow][data-t="start"] [data-bd-logevent]{color:#256447;}
 [data-bd-pet-modal] [data-bd-logrow][data-t="note"] [data-bd-logevent]{color:#276f8b;}
 [data-bd-pet-modal] [data-bd-logevent]{white-space:normal;overflow-wrap:anywhere;line-height:1.7;}
-[data-bd-pet-modal] :focus-visible,[data-bd-pet-card] :focus-visible{outline:2px solid #1685bd;outline-offset:3px;}
-[data-bd-pet-card]{background:#edf8ff;border-color:#b3d5e9;box-shadow:0 16px 48px rgba(18,62,91,.24);}
+[data-bd-pet-modal] :focus-visible,[data-bd-pet-card] :focus-visible{outline:2px solid #287564;outline-offset:2px;}
+[data-bd-pet-card]{background:var(--bd-paper);border-color:var(--bd-line);box-shadow:0 14px 40px #153e3824;}
 [data-bd-pet-cardhead]{color:#4b6c83;border-bottom-color:#c9e0ef;}
 [data-bd-pet-cardhead] b,[data-bd-pet-kv] b{color:#163b55;}
 [data-bd-pet-cardhead] span,[data-bd-pet-item] span i,[data-bd-pet-kv] span,[data-bd-pet-logline] time{color:#4b6c83;}
@@ -730,7 +707,7 @@ window.__ModuleLoader__.load({
 [data-bd-ledger-focus] [data-bd-tok-list]{max-height:none;overflow:visible;}
 [data-bd-ledger-focus] [data-bd-tokrow]{padding-top:8px;padding-bottom:8px;}
 [data-bd-ledger-focus] [data-bd-ledger-footnote]{margin:0;}
-/* 🪞 角色头像保留为唯一主视觉，分类与卡片不再重复堆图标。 */
+/* 头像与页眉插画分层。 */
 [data-bd-settings-mark] [data-bd-settings-avatar]{width:100%;height:100%;border-radius:inherit;object-fit:cover;display:block;}
 
 @media(max-width:660px){
@@ -771,40 +748,40 @@ window.__ModuleLoader__.load({
   [data-bd-ledger-controls]{padding:18px 14px;}
 }
 
-/* Settings workbench: a quiet salt-blue index beside a warm-white workspace. */
-[data-bd-pet-modal]{width:min(1080px,100%);height:min(850px,calc(100dvh - 36px));backdrop-filter:none;-webkit-backdrop-filter:none;}
-[data-bd-settings-head]{padding:21px 26px;border-bottom:1px solid #dbe5e8;}
-[data-bd-settings-title] b{font:600 20px/1.4 'Noto Serif SC','Source Han Serif SC','SimSun',serif;letter-spacing:.06em;}
-[data-bd-settings-title] p{margin-top:4px;font-size:11px;}
-[data-bd-settings-layout]{display:grid;grid-template-columns:172px minmax(0,1fr);flex:1;min-height:0;}
-[data-bd-pet-tabs]{display:flex;flex-direction:column;align-items:stretch;gap:4px;padding:18px 12px;border:0;border-right:1px solid #dbe5e8;background:#f0f5f5;overflow-y:auto;min-height:0;}
-[data-bd-nav-group]{font-size:10px;letter-spacing:.12em;color:#526d79;padding:13px 13px 5px;}
+/* 主目录沿用三个分组和六个入口。窄屏改为上方导航。 */
+[data-bd-settings-layout]{display:grid;grid-template-columns:193px minmax(0,1fr);flex:1;min-height:0;}
+[data-bd-settings-layout]>[data-bd-pet-tabs]{min-width:0;}
+[data-bd-pet-modal]>[data-bd-pet-tabs]{flex-direction:row;align-items:center;padding:10px 18px;border-bottom:1px solid var(--bd-line-soft);}
+[data-bd-pet-tabs]{display:flex;flex-direction:column;align-items:stretch;gap:5px;padding:22px 13px 16px;border-right:1px solid #dbe6df;background:linear-gradient(175deg,#edf4ef,#e7f1ed);overflow:auto;scrollbar-width:thin;min-height:0;}
+[data-bd-nav-group]{display:flex;align-items:center;gap:10px;font-size:11px;letter-spacing:.12em;color:#536f69;padding:17px 13px 4px;}
+[data-bd-nav-group]::after{content:'';flex:1;height:1px;background:#ccddd6;}
 [data-bd-nav-group]:first-child{padding-top:0;}
-[data-bd-pet-tab]{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:3px;white-space:normal;text-align:left;min-height:48px;padding:9px 13px;border-radius:8px;font-size:12px;line-height:1.4;color:#53707e;}
-[data-bd-pet-tab] small{font-size:10px;font-weight:400;letter-spacing:.02em;color:#526d79;}
-[data-bd-pet-tab]:hover{background:#e5edef;color:#255c73;}
-[data-bd-pet-tab][data-on]{box-shadow:none;background:#dcebef;color:#20536b;}
-[data-bd-pet-tab][data-on] small{color:#3d6172;}
-[data-bd-nav-foot]{margin-top:auto;padding:20px 13px 4px;color:#526d79;font:10px/1.8 'Consolas',monospace;letter-spacing:.07em;}
+[data-bd-pet-tab]{position:relative;display:flex;flex:none;flex-direction:column;align-items:flex-start;justify-content:center;gap:3px;white-space:normal;text-align:left;min-height:59px;padding:10px 15px;border-radius:12px;border:1px solid transparent;font-size:14px;line-height:1.45;color:#2d514e;font-weight:600;transition:background .16s ease,border-color .16s ease;}
+[data-bd-pet-tab] small{font-size:11px;font-weight:400;letter-spacing:.02em;color:#536c69;}
+[data-bd-pet-tab]:hover{background:#ffffff91;}
+[data-bd-pet-tab][data-on]{background:#fffef9;border-color:#d3e4db;color:#1a6558;box-shadow:0 3px 10px #204e4110;}
+[data-bd-pet-tab][data-on]::before{content:'';position:absolute;left:-1px;top:25%;height:50%;width:3px;background:#398375;border-radius:6px;}
+[data-bd-nav-foot]{margin-top:auto;padding:20px 10px 6px;color:#4f766e;font:italic 15px/1.7 var(--bd-display);letter-spacing:.06em;text-align:center;}
+[data-bd-nav-foot] svg{display:block;width:86px;margin:0 auto 4px;color:#729e95;}
 [data-bd-settings-main]{display:flex;flex-direction:column;min-width:0;min-height:0;}
-[data-bd-pet-body]{padding:26px;min-height:0;}
-[data-bd-pghead] b{font:600 24px/1.4 'Noto Serif SC','Source Han Serif SC','SimSun',serif;letter-spacing:.035em;color:#204b5e;}
-[data-bd-page-content]{gap:22px;}
-[data-bd-pet-modal] [data-bd-sec]{padding:20px;gap:13px;}
-[data-bd-pet-modal] [data-bd-h] b{font-size:13px;}
-[data-bd-segments]{display:inline-flex;align-self:flex-start;gap:4px;padding:4px;border:1px solid #d4e1e6;border-radius:10px;background:#edf3f3;max-width:100%;}
-[data-bd-segments] button{border:0;border-radius:7px;padding:8px 17px;color:#526d79;background:transparent;font:inherit;font-size:11px;cursor:pointer;}
-[data-bd-segments] button[aria-pressed="true"]{background:#fffefb;color:#235d76;box-shadow:0 1px 4px #233d4a14;}
+[data-bd-segments]{display:inline-flex;align-self:flex-start;gap:4px;padding:4px;border:1px solid var(--bd-line-soft);border-radius:12px;background:#eaf0eb;max-width:100%;box-sizing:border-box;flex-wrap:wrap;}
+[data-bd-segments] button{border:0;border-radius:8px;padding:7px 15px;color:var(--bd-fg-2);background:transparent;font:inherit;font-size:13px;min-height:34px;cursor:pointer;}
+[data-bd-segments] button:hover:not(:disabled){color:#1c6056;background:#ffffff91;}
+[data-bd-segments] button[aria-pressed="true"]{background:var(--bd-paper);color:#185f54;font-weight:600;box-shadow:0 1px 5px #233d4a17;}
+[data-bd-workbench-subnav]{width:100%;display:flex;gap:24px;margin-bottom:19px;padding:0;border:0;border-bottom:1px solid var(--bd-line-soft);border-radius:0;background:none;}
+[data-bd-workbench-subnav] button{font-size:14px;border-radius:0;padding:0 4px 10px;}
+[data-bd-workbench-subnav] button[aria-pressed="true"]{background:none;box-shadow:inset 0 -2px var(--bd-accent);}
 [data-bd-pet-modal] [data-bd-learn-list]{height:360px;min-height:180px;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:2px 7px 2px 0;}
 [data-bd-pet-modal] [data-bd-learn-list]>[data-bd-sec]{padding:17px;flex:none;background:#f9fbfa;}
 [data-bd-list-empty]{display:grid;place-items:center;height:360px;min-height:180px;border:1px dashed #d6e3e6;border-radius:9px;color:#79909a;font-size:11px;}
 [data-bd-pet-modal] [data-bd-settings-log],[data-bd-pet-modal] [data-bd-act]{height:clamp(240px,42vh,420px);max-height:none;min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;}
 [data-bd-pet-modal] [data-bd-logrow]{padding:10px 13px;border-bottom:1px solid #e4ebed;}
 [data-bd-pet-modal] [data-bd-logrow]:last-child{border-bottom:0;}
-[data-bd-pet-modal] [data-bd-logevent]{font-size:11px;}
+[data-bd-pet-modal] [data-bd-logevent]{font-size:12px;}
 [data-bd-pet-modal] [data-bd-soul]{max-height:240px;overflow:auto;overscroll-behavior:contain;}
 [data-bd-advanced]{border-top:1px solid #e0e9eb;padding-top:13px;}
-[data-bd-advanced]>summary,[data-bd-memory]>summary{cursor:pointer;color:#4d7384;font-size:11px;line-height:1.7;}
+[data-bd-advanced]>summary,[data-bd-memory]>summary{cursor:pointer;color:#385e59;font-size:12px;line-height:1.7;}
+[data-bd-advanced]>summary::marker,[data-bd-memory]>summary::marker{color:#5b877f;}
 [data-bd-advanced]>div{display:flex;flex-direction:column;gap:13px;padding-top:15px;}
 [data-bd-memory]{display:block!important;}
 [data-bd-memory]>summary{font-size:13px;font-weight:600;color:#244e62;}
@@ -839,8 +816,8 @@ window.__ModuleLoader__.load({
  [data-bd-memory-result] time{width:100%;}
  [data-bd-memory-results]{max-height:340px;}
 }
-[data-bd-pet-card]{background:#fafcf9;border-color:#ccdde4;backdrop-filter:none;-webkit-backdrop-filter:none;}
-[data-bd-pet-card][data-bd-menu]{width:238px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;}
+[data-bd-pet-card]{backdrop-filter:none;-webkit-backdrop-filter:none;}
+[data-bd-pet-card][data-bd-menu]{--bd-card-width:min(252px,calc(100vw - 20px));overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;}
 [data-bd-menu] [data-bd-pet-cardhead]{padding:13px 15px;color:#748a95;}
 [data-bd-menu] [data-bd-pet-item]{padding:10px 15px;gap:12px;font-size:12px;min-height:38px;}
 [data-bd-menu] [data-bd-pet-item] span i{font-size:9px;margin-top:3px;}
@@ -855,11 +832,13 @@ window.__ModuleLoader__.load({
 @media(max-width:760px){
  [data-bd-settings-layout]{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr);}
  [data-bd-pet-tabs]{flex-direction:row;gap:5px;padding:7px 12px;overflow-x:auto;overflow-y:hidden;border-right:0;border-bottom:1px solid #dbe5e8;}
- [data-bd-nav-group],[data-bd-nav-foot],[data-bd-pet-tab] small{display:none;}
- [data-bd-pet-tab]{min-height:34px;padding:8px 11px;white-space:nowrap;font-size:11px;}
+ [data-bd-nav-group],[data-bd-nav-foot],[data-bd-pet-tab] small,[data-bd-pet-tab][data-on]::before{display:none;}
+ [data-bd-pet-tab][data-on]{box-shadow:inset 0 -2px var(--bd-accent);}
+ [data-bd-coast]{max-width:70%;height:auto;}
+ [data-bd-pet-tab]{min-height:38px;padding:7px 10px;white-space:nowrap;font-size:13px;align-items:center;}
  [data-bd-pet-body]{padding:22px 18px;}
  [data-bd-pghead] b{font-size:22px;}
- [data-bd-pghead] p{font-size:10px;}
+ [data-bd-pghead] p{font-size:12px;}
 }
 @media(max-width:660px){
  [data-bd-page-content]>[data-bd-pet-grid],[data-bd-pet-body]>[data-bd-pet-grid]{grid-template-columns:minmax(0,1fr);}
@@ -921,9 +900,32 @@ window.__ModuleLoader__.load({
 [data-bd-sticker-fileinfo]{color:#527a78;overflow-wrap:anywhere;font-size:11px;line-height:1.7;}
 @media(max-width:500px){[data-bd-sticker-upload]{grid-template-columns:minmax(0,1fr);gap:12px;}[data-bd-sticker-upload-preview]{width:88px;}}
 /* Quiet, page-scoped additions to the existing paper workbench. */
-[data-bd-autonomy-metrics]{display:flex;flex-wrap:wrap;gap:9px 24px;padding:4px 0 10px;border-bottom:1px solid #dce7e6;}
-[data-bd-autonomy-metrics]>span{display:flex;align-items:baseline;gap:7px;font-size:11px;color:#607d86;}
-[data-bd-autonomy-metrics] b{font-size:23px;font-weight:500;color:#2d6570;font-variant-numeric:tabular-nums;}
+[data-bd-learning-setup]{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,305px),1fr));gap:15px;align-items:stretch;}
+[data-bd-learning-model]>[data-bd-row]{align-items:end;}
+[data-bd-learning-model]>[data-bd-note]{margin-top:6px;}
+[data-bd-learning-control]{background:var(--bd-tint);border-radius:12px;padding:12px 15px;flex-wrap:wrap;}
+[data-bd-learning-control]>div{flex:1 1 155px;}
+[data-bd-learning-control] b{font-size:14px;color:#246550;}
+[data-bd-learning-control][data-paused]{background:#fbf2e2;}
+[data-bd-learning-control][data-paused] b{color:#8f531b;}
+[data-bd-pet-modal] [data-bd-full-queue]{color:#804812;line-height:1.7;background:#fff4e2;padding:9px 12px;border-radius:9px;}
+[data-bd-learn-history]{padding-left:12px;border-left:2px solid #bdd5cb;}
+[data-bd-learn-history]+[data-bd-learn-history]{margin-top:-10px;}
+[data-bd-autonomy-metrics]{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:10px 0;padding:14px 0;background:#f0f5f1;border-radius:12px;}
+[data-bd-autonomy-metrics]>span{display:flex;flex-direction:column;align-items:center;gap:4px;font-size:12px;color:#45635e;}
+[data-bd-autonomy-metrics]>span+span{border-left:1px solid #d2e2da;}
+[data-bd-autonomy-metrics] b{font:600 23px/1.2 'Bahnschrift','Segoe UI',sans-serif;color:#275f57;font-variant-numeric:tabular-nums;}
+@media(max-width:600px){
+ [data-bd-autonomy-metrics]{grid-template-columns:repeat(auto-fit,minmax(55px,1fr));padding:11px 0;}
+ [data-bd-autonomy-metrics]>span{font-size:11px;text-align:center;}
+ [data-bd-autonomy-metrics] b{font-size:19px;}
+ [data-bd-learning-setup]{gap:9px;}
+ [data-bd-pet-modal] [data-bd-persona-card] textarea{height:178px;}
+ [data-bd-pet-modal] [aria-label="学习工作区"]{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;width:100%;}
+ [data-bd-pet-modal] [aria-label="学习工作区"] button{padding:6px 1px;}
+ [data-bd-pet-modal] [data-bd-readout]{padding:11px 5px;gap:2px;}
+ [data-bd-pet-modal] [data-bd-readout] b{font-size:13px;}
+}
 [data-bd-inbox-list]{display:flex;flex-direction:column;max-height:310px;overflow:auto;overscroll-behavior:contain;}
 [data-bd-inbox-item]{padding:12px 0;border-bottom:1px solid #e0e9e8;min-width:0;}
 [data-bd-inbox-item]:last-child{border-bottom:0;}
@@ -935,14 +937,48 @@ window.__ModuleLoader__.load({
 [data-bd-journal-paper] p,[data-bd-journal-paper] blockquote{font-family:Georgia,'Noto Serif SC','Songti SC',serif;font-size:13px;line-height:1.95;color:#42625a;margin:11px 0;overflow-wrap:anywhere;}
 [data-bd-journal-paper] a{color:#387f84;text-decoration:underline;text-underline-offset:3px;}
 [data-bd-evidence]{margin:4px 0;padding:8px 11px;border-left:2px solid #a9c7bd;background:#f2f7f1;font-size:11px;line-height:1.75;overflow-wrap:anywhere;}
-/* Menu previews reuse the status snapshot and never issue a request on hover.
- * ⭐ 2026-10-28 重画：旧版是纸白衬线卡（Noto Serif 标题 + 打字机 eyebrow + 直角上沿），
- *    和天蓝主题的菜单/弹窗完全两个时代 —— 使用者反馈「风格明显不搭」。
- *    现在整套复用菜单卡的设计语言：#edf8ff 底、#b3d5e9 描边、14px 圆角、同一套阴影，
- *    标题/正文/虚线分隔与 [data-bd-pet-card] 同源，eyebrow 变小徽章，加一个轻轻的入场动画。 */
-[data-bd-preview]{z-index:3;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:13px 15px 14px;border:1px solid #b3d5e9;border-radius:14px;background:#edf8ff;color:#244a5e;box-shadow:0 16px 48px rgba(18,62,91,.24);line-height:1.6;animation:bdPreviewIn .16s ease-out;}
+[data-bd-health],[data-bd-reader]{border:1px solid #ccdfed;border-radius:12px;background:#fff;color:#204457;min-width:0;overflow-wrap:anywhere;line-height:1.6;}
+[data-bd-task-alert]{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px;padding:10px 16px;font-size:12px;background:#fff5e4;color:#7a4609;border-radius:12px 12px 0 0;}
+[data-bd-task-alert]>div{flex:1 1 220px;}
+[data-bd-task-alert] strong{margin-right:10px;}
+[data-bd-health][data-tone=stop] [data-bd-task-alert]{background:#fff0ec;color:#8f3019;}
+[data-bd-task-details]>summary{padding:12px 16px;cursor:pointer;font-size:13px;color:#254d66;}
+[data-bd-task-details]>summary span{margin-left:12px;color:#44637a;font-size:12px;}
+[data-bd-task-body]{padding:0 16px 15px;}
+[data-bd-task-body] p,[data-bd-reader] p{margin:3px 0;color:#365d6b;font-size:12px;line-height:1.7;white-space:pre-wrap;}
+[data-bd-task-body] [data-bd-row]{margin-top:10px;}
+[data-bd-reader]{padding:19px 22px;display:grid;grid-template-columns:minmax(0,1fr);gap:13px;scroll-margin:14px;}
+[data-bd-reader]>[data-bd-row]>b{font-size:17px;}
+[data-bd-reader]:focus-visible,[data-bd-task-details] summary:focus-visible{outline:2px solid #0d696b;outline-offset:2px;}
+[data-bd-read-group],[data-bd-local-entry]{display:grid;gap:10px;grid-template-columns:minmax(0,1fr);}
+[data-bd-reader] [data-bd-row]{display:flex;gap:9px;align-items:center;flex-wrap:wrap;}
+[data-bd-quote]{padding:12px 16px;border-left:3px solid #168375;background:#edf7f3;border-radius:0 10px 10px 0;}
+[data-bd-quote] span,[data-bd-read-group] [data-bd-row]>span{font-size:12px;color:#346458;}
+[data-bd-quote] blockquote{margin:5px 0 0;color:#11394a;font:600 18px/1.6 'Noto Serif SC','Songti SC','SimSun',serif;white-space:pre-wrap;overflow-wrap:anywhere;}
+[data-bd-note-fields],[data-bd-reading-card]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:center;}
+[data-bd-reader] textarea[data-bd-input]{box-sizing:border-box;min-width:0;width:100%;height:auto;min-height:66px;max-height:220px;padding:9px 12px;font-size:13px;line-height:1.6;}
+[data-bd-reader] textarea[aria-label="共读材料"]{min-height:148px;}
+[data-bd-reader] [data-bd-reading-card] img{width:100%;border-radius:12px;max-width:340px;}
+[data-bd-local-entry]{border-top:1px solid #d7e7e8;padding-top:12px;}
+[data-bd-source-pair]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}
+[data-bd-source-pair]>[data-bd-quote]:first-child{border-left-color:#bc7c32;background:#fcf5e9;}
+[data-bd-source-pair]>[data-bd-quote]:first-child span{color:#80521b;}
+[data-bd-local-tools]{padding:8px 12px;border:1px solid #cddfdf;border-radius:9px;background:#f8fbf9;font-size:12px;}
+[data-bd-local-tools]>summary{cursor:pointer;line-height:1.7;font-weight:600;color:#235960;}
+[data-bd-local-tools][open]>summary{margin-bottom:9px;}
+[data-bd-reader] :is(button,textarea,input,summary,a):focus-visible,[data-bd-health] :is(button,summary,a):focus-visible{outline:2px solid #168375;outline-offset:3px;}
+[data-bd-read-label]{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;font-size:12px;font-weight:600;color:#305565;}
+[data-bd-read-label] textarea{font-weight:400;}
+[data-bd-local-feedback] pre{font:inherit;line-height:1.7;white-space:pre-wrap;word-break:break-word;}
+[data-bd-feedback-option]{display:inline-flex;align-items:center;gap:4px;}
+@media(max-width:660px){[data-bd-source-pair]{grid-template-columns:minmax(0,1fr);}[data-bd-reader] [data-bd-quote] blockquote{font-size:16px;}}
+[data-bd-reader] [data-bd-segments]{min-width:0;flex-wrap:wrap;}
+[data-bd-pet-modal] [data-bd-task-details]>[data-bd-inbox-panel]{border:0;border-top:1px solid #d7e8f4;box-shadow:none;border-radius:0 0 12px 12px;}
+@media(max-width:660px){[data-bd-task-details]>summary span{display:block;margin-left:15px;}[data-bd-reader]{padding:15px;}[data-bd-note-fields],[data-bd-reading-card]{grid-template-columns:minmax(0,1fr);}[data-bd-reader] [data-bd-segments] button{padding:5px 9px;}}
+/* 预览使用现有状态，悬停时不发请求。 */
+[data-bd-preview]{z-index:3;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:13px 15px 14px;border:1px solid #c5d7cf;border-radius:14px;background:#fffefa;color:#264743;box-shadow:0 16px 42px #163c3626;line-height:1.6;animation:bdPreviewIn .16s ease-out;}
 @keyframes bdPreviewIn{from{opacity:0;transform:translateY(5px) scale(.98);}to{opacity:1;transform:none;}}
-[data-bd-preview-eyebrow]{display:inline-flex;align-items:center;gap:4px;width:fit-content;padding:2px 9px;border-radius:999px;background:#d9edf9;color:#2f6c92;font-size:10px;letter-spacing:.05em;}
+[data-bd-preview-eyebrow]{display:inline-flex;align-items:center;gap:4px;width:fit-content;padding:2px 9px;border-radius:999px;background:#e1efe8;color:#275d53;font-size:10px;letter-spacing:.05em;}
 [data-bd-preview-title]{display:block;font-size:13.5px;font-weight:700;color:#163b55;margin:8px 0 9px;}
 [data-bd-preview-row]{display:flex;align-items:baseline;justify-content:space-between;gap:14px;padding:6px 0;border-bottom:1px dashed #c9e2f1;font-size:12px;}
 [data-bd-preview-row]>span{color:#4b6c83;flex:none;}
@@ -952,65 +988,21 @@ window.__ModuleLoader__.load({
 @media(max-width:660px){[data-bd-sticker-list]{height:360px;}[data-bd-sticker-grid]{grid-template-columns:repeat(auto-fill,minmax(116px,1fr));gap:10px;}[data-bd-sticker-detail]{grid-template-columns:90px minmax(0,1fr);gap:12px;padding:13px;}[data-bd-basic-grid]>[data-bd-sec]>textarea{flex:none!important;}}
 @media(prefers-reduced-motion:reduce){[data-bd-pet-modal]{animation:none;}[data-bd-preview]{animation:none;}[data-bd-pet-mood]{animation:none;}[data-bd-tok-bar] i,[data-bd-btn],[data-bd-sw]{transition:none;}}
 
-/* ────────────── 视频工作室：明亮编辑台 ────────────── */
-[data-bd-settings-page="video"]{color:#26354a;}
-[data-bd-settings-page="video"] [data-bd-pet-grid]{gap:16px;}
-[data-bd-settings-page="video"] [data-bd-sec]{background:linear-gradient(145deg,#fffefd 0%,#f6f8ff 100%);border:1px solid #d9e2ee;border-radius:16px;box-shadow:0 10px 28px rgba(48,67,108,.08);padding:19px 20px;}
-[data-bd-settings-page="video"] [data-bd-sec]:hover{border-color:#c6d3e4;box-shadow:0 12px 32px rgba(48,67,108,.11);}
-[data-bd-settings-page="video"] [data-bd-h]{color:#6a7890;font-size:11px;letter-spacing:.08em;text-transform:uppercase;}
-[data-bd-settings-page="video"] [data-bd-h] b{color:#1d2c47;font-size:15px;letter-spacing:.01em;}
-[data-bd-settings-page="video"] [data-bd-note]{color:#69778d;line-height:1.65;}
-[data-bd-settings-page="video"] [data-bd-label]{color:#31445f;font-weight:600;}
-[data-bd-settings-page="video"] [data-bd-input]{background:#fff;color:#26354a;border-color:#cfdbe8;box-shadow:0 2px 0 rgba(62,86,130,.03);}
-[data-bd-settings-page="video"] [data-bd-input]::placeholder{color:#8a98a8;}
-[data-bd-settings-page="video"] [data-bd-input]:focus{border-color:#5b63d4;outline:3px solid rgba(91,99,212,.14);}
-[data-bd-settings-page="video"] [data-bd-segments]{padding:4px;background:#f0f3ff;border:1px solid #d9def7;border-radius:12px;gap:4px;}
-[data-bd-settings-page="video"] [data-bd-segments] [data-bd-btn],
-[data-bd-settings-page="video"] [data-bd-segments] button{border-color:transparent;background:transparent;color:#5f6d86;border-radius:9px;}
-[data-bd-settings-page="video"] [data-bd-segments] [aria-pressed="true"]{background:#fff;color:#4f58bf;border-color:#cfd3f6;box-shadow:0 3px 10px rgba(78,86,180,.12);font-weight:700;}
-[data-bd-settings-page="video"] [data-bd-btn][data-primary]{background:#ed6a57;border-color:#ed6a57;color:#fff;box-shadow:0 7px 16px rgba(237,106,87,.22);}
-[data-bd-settings-page="video"] [data-bd-btn][data-primary]:hover:not(:disabled){background:#d95646;border-color:#d95646;box-shadow:0 9px 20px rgba(237,106,87,.28);}
-[data-bd-settings-page="video"] [data-bd-btn]:not([data-primary]){background:#fff;border-color:#cfdbe8;color:#425570;}
-[data-bd-settings-page="video"] [data-bd-btn]:not([data-primary]):hover:not(:disabled){background:#f3f6ff;border-color:#aebce2;color:#4f58bf;}
-[data-bd-settings-page="video"] [data-bd-msg]{background:#eef5ff;border:1px solid #d0e0f4;color:#3d5e83;}
-[data-bd-settings-page="video"] [data-bd-msg][data-warn]{background:#fff0ec;border-color:#f1c6bb;color:#a1483e;}
-[data-bd-settings-page="video"] [data-bd-video-progress]{position:relative;padding:12px 14px 12px 18px;background:linear-gradient(90deg,#fff1e9,#f0f3ff);border-color:#f0c9bd;color:#42516c;font-weight:600;overflow:hidden;}
-[data-bd-settings-page="video"] [data-bd-video-progress]::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:#ed6a57;}
-[data-bd-settings-page="video"] [data-bd-video-stage="starting"],[data-bd-settings-page="video"] [data-bd-video-stage="authoring"],[data-bd-settings-page="video"] [data-bd-video-stage="plan"],[data-bd-settings-page="video"] [data-bd-video-stage="cover"],[data-bd-settings-page="video"] [data-bd-video-stage="render"],[data-bd-settings-page="video"] [data-bd-video-stage="verify"],[data-bd-settings-page="video"] [data-bd-video-stage="publish"]{background:#fff1e9;color:#b85b4d;border:1px solid #f0c9bd;}
-[data-bd-settings-page="video"] [data-bd-video-stage="done"]{background:#eef1ff;color:#4e58b7;border:1px solid #cfd4f4;}
-[data-bd-settings-page="video"] [data-bd-video-stage="failed"],[data-bd-settings-page="video"] [data-bd-video-stage="interrupted"],[data-bd-settings-page="video"] [data-bd-video-stage="stopped"]{background:#fff0ec;color:#a1483e;border:1px solid #f1c6bb;}
-[data-bd-settings-page="video"] [data-bd-empty]{padding:28px 18px;border:1px dashed #cad7e4;border-radius:12px;background:#fafcff;color:#76859a;}
-[data-bd-settings-page="video"] [data-bd-video-intro]{border-top:3px solid #ed6a57;}
-[data-bd-settings-page="video"] [data-bd-video-studio]>[data-bd-sec]:nth-child(2){background:linear-gradient(145deg,#fbfcff 0%,#f8f5ff 100%);}
-[data-bd-settings-page="video"] [data-bd-video-studio]>[data-bd-sec]:nth-child(3){background:linear-gradient(145deg,#fffdf9 0%,#fff8f3 100%);}
-[data-bd-settings-page="video"] [data-bd-video-studio]>[data-bd-sec]:nth-child(4){background:linear-gradient(145deg,#fffefd 0%,#f6f8ff 100%);}
-
-/* Shared sky palette and compact navigation; avoid blur in the host workspace. */
-[data-bd-pet-mask]{background:rgba(29,70,101,.17);}
-[data-bd-pet-modal]{background:#f7fbff;border:1px solid #cce3f3;border-radius:20px;box-shadow:0 24px 80px #205c8426;color:#24465f;}
-[data-bd-settings-head]{padding:18px 24px;border-color:#daeaf5;background:#ffffff;}
-[data-bd-settings-title] b{font:650 23px/1.2 'Bahnschrift','Segoe UI Variable Text',sans-serif;letter-spacing:.025em;color:#185981;}
-[data-bd-settings-title] p{margin-top:5px;color:#58768e;font-size:11px;}
-[data-bd-settings-layout]{grid-template-columns:174px minmax(0,1fr);}
-[data-bd-pet-tabs]{background:#eff7fe;border-color:#d6e9f7;padding:18px 12px;gap:8px;}
-[data-bd-nav-group]{color:#466b84;font-size:10px;letter-spacing:.06em;padding:8px 12px 2px;}
-[data-bd-pet-tab]{min-height:53px;padding:11px 12px;border:1px solid transparent;border-radius:11px;color:#41627b;transition:background .14s ease,border-color .14s ease;}
-[data-bd-pet-tab] small{color:#466b84;line-height:1.5;font-size:10px;}
-[data-bd-pet-tab]:hover{background:#e4f2ff;border-color:#d4e9f9;}
-[data-bd-pet-tab][data-on]{background:#fff;border-color:#bbddf5;color:#126a9a;box-shadow:0 3px 12px #3073a010;}
-[data-bd-pet-tab][data-on] small{color:#46718c;}
-[data-bd-nav-foot]{color:#55748d;letter-spacing:.08em;}
-[data-bd-settings-main]{background:#f7fbff;}
-[data-bd-pet-body]{padding:22px 26px 26px;scrollbar-color:#bedbef transparent;scroll-behavior:auto;}
-[data-bd-pghead] b{font:600 22px/1.45 'Microsoft YaHei UI','PingFang SC',sans-serif;letter-spacing:0;color:#24465f;}
-[data-bd-pghead] p{font-size:12px;color:#54738b;line-height:1.7;margin-top:5px;}
-[data-bd-page-content]{gap:18px;}
-[data-bd-workbench-subnav]{margin-bottom:20px;display:flex;gap:6px;width:fit-content;flex-wrap:wrap;}
-[data-bd-segments]{border-color:#d5e7f5;background:#edf6fd;padding:4px;border-radius:10px;}
-[data-bd-segments] button{color:#466b84;padding:8px 13px;min-height:34px;}
-[data-bd-segments] button[aria-pressed="true"]{background:#fff;color:#126a9a;box-shadow:0 1px 5px #1b639516;}
+[data-bd-pet-modal] [data-bd-toggle]+[data-bd-toggle]{border-top:1px solid #e5ebe5;padding-top:12px;}
+[data-bd-pet-modal] [data-bd-toggle] [data-bd-label]+[data-bd-note]{margin-top:3px;}
+[data-bd-pet-modal] [data-bd-run-state] [data-bd-readout] b{overflow-wrap:anywhere;white-space:normal;}
+[data-bd-pet-modal] [data-bd-reader]{background:var(--bd-paper);border-color:var(--bd-line-soft);border-radius:16px;box-shadow:var(--bd-shadow);}
+[data-bd-pet-modal] [data-bd-journal-paper]{background:#fbf9ef;border-color:#e2deca;border-left:3px solid #81a99c;}
+[data-bd-pet-modal] [data-bd-logrow]{border-color:#e1e9e4;}
+[data-bd-pet-modal] [data-bd-advanced]{border-color:var(--bd-line-soft);}
+[data-bd-pet-modal] [data-bd-list-empty]{color:var(--bd-fg-3);font-size:12px;background:#fafaf6;}
+/* 视频工作室沿用工作台的表单和按钮，保留进度和失败状态。 */
+[data-bd-settings-page="video"] [data-bd-label]{font-weight:600;}
+[data-bd-settings-page="video"] [data-bd-video-progress]{position:relative;padding:12px 14px;border-left:3px solid #7798ac;background:#edf3f8;color:#334e67;font-weight:600;}
+[data-bd-settings-page="video"] [data-bd-video-stage]:not([data-warn]){background:#e9f0f7;color:#375974;}
+[data-bd-settings-page="video"] [data-bd-empty]{padding:24px 18px;border:1px dashed var(--bd-line);border-radius:12px;background:#f9fbfa;color:var(--bd-fg-3);}
 [data-bd-browse-settings] [data-bd-browse-topic][aria-pressed="false"]{background:transparent;border-color:transparent;box-shadow:none;}
-[data-bd-browse-settings] [data-bd-browse-topic][aria-pressed="true"]{background:#d7edfa;border-color:#79b8db;color:#114e76;font-weight:700;box-shadow:0 1px 3px #1b63951c;}
+[data-bd-browse-settings] [data-bd-browse-topic][aria-pressed="true"]{background:#d1e8de;border-color:#8bbdae;color:#195446;font-weight:700;box-shadow:0 1px 3px #1b63951c;}
 [data-bd-browse-settings] > [data-bd-field]{flex:none;}
 [data-bd-browse-common]{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:12px;align-items:start;}
 [data-bd-browse-common]>[data-bd-field],[data-bd-browse-refine]>div>[data-bd-field]{flex:none;min-width:0;}
@@ -1019,33 +1011,32 @@ window.__ModuleLoader__.load({
 [data-bd-review-controls]{padding:12px 0 16px;border-bottom:1px solid #d7e8f4;}
 [data-bd-advanced]>summary{display:list-item;cursor:pointer;line-height:1.8;}
 @media(max-width:660px){[data-bd-browse-common]{grid-template-columns:minmax(0,1fr);}}
-[data-bd-pet-modal] [data-bd-sec]{background:#fff;border-color:#d7e8f4;border-radius:13px;box-shadow:0 3px 12px #24649204;padding:18px;gap:12px;}
-[data-bd-pet-modal] [data-bd-h] b{color:#2a4d65;}
-[data-bd-pet-modal] [data-bd-note]{color:#537289;line-height:1.7;}
-[data-bd-pet-modal] [data-bd-btn]{border-color:#c5dfef;border-radius:9px;background:#fff;color:#2d678b;box-shadow:none;}
-[data-bd-pet-modal] [data-bd-btn]:hover:not(:disabled){background:#eff7ff;border-color:#9fc9e4;box-shadow:none;}
-[data-bd-pet-modal] [data-bd-btn][data-primary]{background:#137eaf;border-color:#137eaf;color:#fff;box-shadow:0 4px 12px #177baa16;}
-[data-bd-pet-modal] [data-bd-btn][data-primary]:hover:not(:disabled){background:#096c9d;border-color:#096c9d;}
-[data-bd-pet-modal] [data-bd-input]{background:#fbfdff;border-color:#c8e0f0;color:#274a62;border-radius:9px;}
-[data-bd-pet-modal] [data-bd-input]:focus{outline:2px solid #8ec9ee;outline-offset:1px;border-color:#64afd9;}
-[data-bd-pet-modal] [data-bd-sw][data-on]{background:#2389bb;}
-[data-bd-pet-modal] [data-bd-msg][data-good]{background:#edf7ff;border-color:#bbdef5;color:#23678d;}
-[data-bd-pet-modal] [data-bd-badge][data-live]{background:#e7f4ff;color:#1b6a96;}
-[data-bd-run-launches]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;}
-[data-bd-run-launch]{display:flex;flex-direction:column;gap:13px;padding:19px;border:1px solid #c2dff2;border-radius:15px;background:linear-gradient(140deg,#fff 25%,#edf7ff);min-width:0;box-shadow:0 5px 20px #286f9c08;}
-[data-bd-run-launch] h2{margin:0;color:#1a5c84;font-size:18px;font-weight:600;}
-[data-bd-pet-modal] [data-bd-run-launch] [data-bd-ico]{display:block;flex:none;width:21px;height:21px;color:#2387b8;}
-[data-bd-run-launch] p{margin:0;color:#526f85;font-size:12px;line-height:1.7;}
-[data-bd-launch-meta]{display:flex;flex-direction:column;gap:4px;margin-top:auto;color:#466b84;font-size:11px;}
+/* 白帆与月色。插画有自己的列，模型名和按钮始终占满下方空间。 */
+[data-bd-run-launches]{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;}
+[data-bd-run-launch]{--bd-action:#286c60;--bd-action-hover:#1d564f;display:flex;flex-direction:column;gap:13px;padding:19px 21px 18px;border:1px solid #c7ded4;border-radius:18px;background:linear-gradient(117deg,#f7fcf6,#e3f3eb);min-width:0;box-shadow:var(--bd-shadow);}
+[data-bd-run-launch="background"]{--bd-action:#496585;--bd-action-hover:#38516f;background:linear-gradient(117deg,#fafbff,#e7eef8);border-color:#d2ddeb;}
+[data-bd-launch-intro]{display:grid;align-items:center;grid-template-columns:minmax(0,1fr) 30%;gap:6px;}
+[data-bd-vignette]{display:block;width:100%;max-width:134px;justify-self:end;pointer-events:none;}
+[data-bd-run-launch] h2{margin:0;color:var(--bd-action);font:700 20px/1.45 var(--bd-display);letter-spacing:.035em;}
+[data-bd-run-launch] p{margin:6px 0 0;color:#465e60;font-size:12px;line-height:1.7;text-wrap:pretty;}
+[data-bd-run-launch] [data-bd-row]{gap:6px 10px;}
+[data-bd-launch-meta]{display:flex;gap:4px 12px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-top:auto;padding-top:10px;border-top:1px solid #32565921;color:#3d585d;font-size:12px;font-variant-numeric:tabular-nums;}
 [data-bd-launch-meta] span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-[data-bd-run-launch] [data-bd-btn]{width:100%;min-height:39px;margin-top:2px;font-size:13px;}
-[data-bd-run-details]{border:1px solid #d7e8f4;border-radius:12px;background:#fff;padding:14px 16px;}
-[data-bd-run-details]>summary{cursor:pointer;color:#3b6681;font-size:12px;}
-[data-bd-run-details][open]>summary{margin-bottom:14px;}
+[data-bd-pet-modal] [data-bd-run-launch] [data-bd-ico]{display:block;width:17px;height:17px;}
+[data-bd-pet-modal] [data-bd-run-launch] [data-bd-btn]{width:100%;min-height:40px;font-size:14px;letter-spacing:.035em;gap:8px;}
+[data-bd-run-shelf],[data-bd-run-details]{border:1px solid var(--bd-line-soft);border-radius:15px;background:var(--bd-paper);box-shadow:var(--bd-shadow);min-width:0;}
+[data-bd-run-shelf]>[data-bd-health]{border:0;border-radius:15px 15px 0 0;background:none;}
+[data-bd-run-shelf]>[data-bd-curiosity-journal]:not(:first-child){border-top:1px solid var(--bd-line-soft);}
+[data-bd-run-shelf] :is([data-bd-curiosity-journal],[data-bd-task-details])>summary,[data-bd-run-details]>summary{display:grid;grid-template-columns:auto minmax(0,1fr) 8px;align-items:center;column-gap:16px;cursor:pointer;list-style:none;color:var(--bd-fg);font-size:13px;line-height:1.65;padding:13px 19px;}
+[data-bd-run-shelf] :is([data-bd-curiosity-journal],[data-bd-task-details])>summary::after,[data-bd-run-details]>summary::after{content:'';grid-column:3;grid-row:1;width:6px;height:6px;border:solid #577e75;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);transition:transform .15s;}
+[data-bd-run-shelf] details[open]>summary::after,[data-bd-run-details][open]>summary::after{transform:rotate(225deg);}
+[data-bd-run-shelf] summary:hover,[data-bd-run-details]>summary:hover{background:#e8f4ed88;border-radius:12px;}
+[data-bd-run-shelf] [data-bd-task-details]>summary span,[data-bd-pet-modal] [data-bd-curiosity-journal]>summary>[data-bd-note]{color:var(--bd-fg-3);font-size:12px;margin:0;text-align:right;}
+[data-bd-journal-title]{font-weight:700;}
+[data-bd-run-details][open]{padding:0 16px 16px;}
+[data-bd-run-details][open]>summary{margin:0 -16px 4px;}
 [data-bd-run-details]>[data-bd-sec]{margin-bottom:14px;}
-[data-bd-curiosity-journal]{border:1px solid #d8e4e8;border-radius:13px;background:#fffdf8;padding:14px 17px;}
-[data-bd-curiosity-journal]>summary{cursor:pointer;color:#446879;font-size:12px;line-height:1.8;}
-[data-bd-journal-title]{font-weight:700;color:#365e76;margin-right:12px;}
+[data-bd-curiosity-journal]>[data-bd-journal-content]{padding:6px 18px 18px;}
 [data-bd-journal-content],[data-bd-journal-explore],[data-bd-journal-finds]{display:flex;flex-direction:column;gap:13px;min-width:0;}
 [data-bd-journal-content]{padding-top:16px;}
 [data-bd-journal-form]{display:flex;flex-wrap:wrap;align-items:flex-end;gap:10px;}
@@ -1063,30 +1054,86 @@ window.__ModuleLoader__.load({
 [data-bd-curiosity-journal] a{color:#137fa5;text-underline-offset:3px;}
 [data-bd-journal-source]{display:inline-block;margin-bottom:6px;}
 [data-bd-journal-empty]{padding:22px 15px;color:#6c7f88;line-height:1.8;background:#faf8f2;border-radius:9px;font-size:12px;}
-@media(max-width:660px){[data-bd-curiosity-journal]{padding:13px 14px;}[data-bd-curiosity-journal]>summary>[data-bd-note]{display:block;margin-left:14px;}[data-bd-journal-content] [data-bd-grow]{min-width:0;}[data-bd-journal-content]>[data-bd-row]{justify-content:space-between;}[data-bd-journal-content]>[data-bd-row]>[data-bd-grow]{display:none;}}
+@media(max-width:660px){[data-bd-journal-content] [data-bd-grow]{min-width:0;}[data-bd-journal-content]>[data-bd-row]{justify-content:space-between;}[data-bd-journal-content]>[data-bd-row]>[data-bd-grow]{display:none;}}
 [data-bd-week-recovery]>div:only-child{grid-column:1/-1;}
-[data-bd-pet-modal] [data-bd-settings-page="video"] [data-bd-pet-grid]>[data-bd-sec]{background:#fff;border-color:#d7e8f4;box-shadow:0 3px 12px #24649204;}
-[data-bd-pet-modal] [data-bd-video-stage]:not([data-warn]){background:#e8f5ff;color:#216c94;border-color:#bfdff5;}
-[data-bd-settings-page="video"] [data-bd-video-intro]{border-top-color:#50aada;}
-[data-bd-settings-page="video"] [data-bd-segments]{background:#edf6fd;border-color:#d5e7f5;}
-[data-bd-settings-page="video"] [data-bd-segments] [aria-pressed="true"]{color:#126a9a;border-color:#b6d9ef;}
-[data-bd-settings-page="video"] [data-bd-video-progress]{background:#eef8ff;border-color:#b6d9ef;}
-[data-bd-settings-page="video"] [data-bd-video-progress]::before{background:#50aada;}
-[data-bd-pet-card][data-bd-menu]{box-sizing:border-box;background:#f5fbff;border-color:#b6dcf3;border-radius:17px;box-shadow:0 14px 40px #245c7e24;padding-top:3px;}
-[data-bd-menu] [data-bd-pet-cardhead]{padding:13px 16px 12px;border-color:#d5eaf8;background:#fff;}
-[data-bd-menu] [data-bd-pet-cardhead] b{font-size:14px;color:#225d81;}
-[data-bd-menu] [data-bd-pet-item]{border-radius:10px;color:#285f82;min-height:38px;}
-[data-bd-menu] [data-bd-pet-item]:hover:not(:disabled){background:#e3f2ff;}
-[data-bd-menu] [data-bd-menu-key="session"],[data-bd-menu] [data-bd-menu-key="background"]{width:calc(100% - 24px);margin:9px 12px;padding:11px 12px;background:#e7f4ff;border:1px solid #c3e1f5;}
-[data-bd-menu] [data-bd-menu-key="session"] span>div,[data-bd-menu] [data-bd-menu-key="background"] span>div{font-size:13px;font-weight:600;color:#176b9a;}
-[data-bd-menu] [data-bd-pet-item] i{font-size:10px;line-height:1.5;color:#4b718a;}
-[data-bd-menu-token]{background:#eaf5ff;border-color:#cce5f6;padding:11px 15px;}
-[data-bd-menu-token] span,[data-bd-menu-token] small{color:#466b84;}
-[data-bd-menu-token] b{font-size:16px;color:#226c98;}
-[data-bd-preview]{background:#f5fbff;border-color:#b6dcf3;box-shadow:0 12px 32px #245c7e1c;}
-@media(max-width:760px){[data-bd-settings-layout]{grid-template-columns:minmax(0,1fr);}[data-bd-settings-head]{padding:14px 18px;}[data-bd-pet-tabs]{padding:9px 12px;gap:6px;}[data-bd-pet-tab]{min-height:39px;white-space:nowrap;padding:8px 12px;}[data-bd-pghead] b{font-size:20px;}[data-bd-pet-body]{padding:18px;}[data-bd-run-launches]{gap:12px;}[data-bd-run-launch]{padding:14px;}[data-bd-run-launch] h2{font-size:15px;}}
-@media(max-width:480px){[data-bd-run-launches]{grid-template-columns:minmax(0,1fr);}[data-bd-run-launch]{gap:9px;}[data-bd-run-launch] p{font-size:11px;}}
-@media(prefers-reduced-motion:reduce){[data-bd-pet-tab],[data-bd-pet-modal] *{scroll-behavior:auto!important;transition:none!important;}}
+/* 桌宠菜单与工作台使用同一套字号、纸色和状态色。 */
+[data-bd-pet-card][data-bd-menu]{box-sizing:border-box;border-radius:17px;padding-top:3px;}
+[data-bd-menu] [data-bd-pet-cardhead]{padding:12px 16px;border-color:var(--bd-line-soft);background:#f0f6f0;}
+[data-bd-menu] [data-bd-pet-cardhead] b{font-size:15px;color:var(--bd-fg);}
+[data-bd-menu] [data-bd-pet-cardhead] span{color:var(--bd-fg-2);font-size:11px;}
+[data-bd-menu] [data-bd-pet-item]{border-radius:10px;color:var(--bd-fg);min-height:38px;font-size:13px;}
+[data-bd-menu] :is([data-bd-menu-key="session"],[data-bd-menu-key="background"]){width:calc(100% - 24px);margin:9px 12px;padding:10px 12px;background:#e6f3eb;border:1px solid #cce1d5;color:#205e54;font-weight:600;}
+[data-bd-menu] [data-bd-menu-key="background"]{background:#edf2f8;border-color:#d2e0ec;color:#425f80;}
+[data-bd-menu] [data-bd-pet-item]:hover:not(:disabled){background:#deede6;}
+[data-bd-menu] [data-bd-menu-key="background"]:hover:not(:disabled){background:#dfeaf7;}
+[data-bd-menu] [data-bd-pet-item] span i{font-size:11px;line-height:1.5;color:var(--bd-fg-3);font-weight:400;}
+[data-bd-menu] [data-bd-pet-item] [data-bd-ico]{color:inherit;}
+[data-bd-menu-token]{background:#f0f5ef;border-color:var(--bd-line-soft);padding:11px 15px;}
+[data-bd-menu-token] span,[data-bd-menu-token] small{color:var(--bd-fg-3);font-size:11px;}
+[data-bd-menu-token] b{font-size:16px;color:#205d51;}
+@media(max-width:950px){
+ [data-bd-pet-body]{padding:18px;}
+ [data-bd-settings-layout]{grid-template-columns:171px minmax(0,1fr);}
+ [data-bd-pet-tabs]{padding:15px 9px;}
+ [data-bd-run-launches]{gap:12px;}
+ [data-bd-run-launch]{padding:15px;gap:10px;}
+ [data-bd-run-launch] h2{font-size:18px;}
+ [data-bd-launch-intro]{grid-template-columns:minmax(0,1fr) 24%;}
+}
+@media(max-width:760px){
+ [data-bd-settings-layout]{grid-template-columns:minmax(0,1fr);}
+ [data-bd-settings-head]{padding:10px 18px;}
+ [data-bd-pet-tabs]{padding:7px 9px;gap:4px;}
+ [data-bd-page-content]{gap:13px;}
+ [data-bd-pet-modal] [data-bd-sec]{padding:15px;gap:12px;}
+ [data-bd-pet-modal] [data-bd-segments] button{padding:7px 8px;font-size:12px;}
+ [data-bd-pet-modal] [data-bd-segments] [data-bd-learning-workspace]{padding-inline:1px;}
+ [data-bd-workbench-subnav]{gap:10px;margin-bottom:12px;}
+ [data-bd-pet-body]{padding:16px;}
+}
+@media(max-width:600px){
+ [data-bd-pet-mask]{padding:6px;}
+ [data-bd-pet-modal]{height:calc(100dvh - 12px);border-radius:16px;}
+ [data-bd-settings-head]{padding:10px 14px;gap:10px;}
+ [data-bd-settings-title] b{font-size:21px;}
+ [data-bd-settings-title] p{display:none;}
+ [data-bd-settings-mark]{width:34px;height:34px;}
+ [data-bd-coast]{max-width:65%;right:0;mask-image:linear-gradient(90deg,transparent 14%,#000 53%);}
+ [data-bd-pet-body]{padding:14px 12px;}
+ [data-bd-settings-layout]>[data-bd-pet-tabs]{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));padding:6px;gap:3px;}
+ [data-bd-pet-tab]{padding:6px 1px;min-height:35px;font-size:12px;}
+ [data-bd-workbench-subnav]{display:grid;grid-template-columns:repeat(auto-fit,minmax(76px,1fr));gap:2px;}
+ [data-bd-run-launches]{grid-template-columns:minmax(0,1fr);}
+ [data-bd-run-launch]{padding:13px 15px;gap:9px;}
+ [data-bd-launch-intro]{grid-template-columns:minmax(0,1fr) 26%;}
+ [data-bd-launch-meta]{padding-top:6px;}
+ [data-bd-run-shelf] :is([data-bd-curiosity-journal],[data-bd-task-details])>summary{grid-template-columns:minmax(0,1fr) 8px;row-gap:2px;padding:11px 15px;}
+ [data-bd-run-shelf] :is([data-bd-curiosity-journal],[data-bd-task-details])>summary::after{grid-column:2;}
+ [data-bd-run-shelf] [data-bd-task-details]>summary span,[data-bd-pet-modal] [data-bd-curiosity-journal]>summary>[data-bd-note]{grid-column:1;text-align:left;}
+}
+@media(max-width:370px),(max-height:690px){
+ [data-bd-settings-page="run"]>[data-bd-pghead] p{display:none;}
+ [data-bd-pet-modal] [data-bd-run-launch]{padding:11px 12px;gap:7px;}
+ [data-bd-run-launch] p{margin-top:3px;}
+ [data-bd-launch-meta]{font-size:11px;}
+}
+@media(max-height:540px){
+  [data-bd-settings-head]{padding:6px 14px;}
+ [data-bd-settings-mark]{width:30px;height:30px;}
+ [data-bd-settings-title] b{font-size:20px;}
+ [data-bd-coast]{max-height:100%;}
+ [data-bd-pet-tabs]{gap:3px;}
+ [data-bd-nav-group]{padding-top:7px;}
+ [data-bd-nav-foot]{display:none;}
+ [data-bd-pet-tab]{min-height:37px;padding-block:5px;}
+ [data-bd-pet-tab] small{display:none;}
+  [data-bd-settings-title] p,[data-bd-settings-page="run"]>[data-bd-pghead] p{display:none;}
+  [data-bd-pet-body]{padding:12px 14px;}
+  [data-bd-page-content]{gap:10px;}
+  [data-bd-run-launch]{padding:12px;gap:7px;}
+}
+[data-bd-pet-mask][data-reduced-motion],[data-bd-pet-mask][data-reduced-motion] *,[data-bd-pet-mask][data-reduced-motion] *::after{animation:none!important;transition:none!important;scroll-behavior:auto!important;}
+@media(prefers-reduced-motion:reduce){[data-bd-pet-mask],[data-bd-pet-mask] *,[data-bd-pet-mask] *::after,[data-bd-pet-card]{animation:none!important;scroll-behavior:auto!important;transition:none!important;}}
 `
 
     /* ────────────── 小组件 ────────────── */
@@ -1462,6 +1509,347 @@ window.__ModuleLoader__.load({
     }
 
     /* 🐟 状态卡：字段全部来自 /status（feiyu 激活/轮次/今日挑选/本轮 token、bgBusy、loggedIn） */
+    // Shared by the desk and pet. A legacy host has no capability summary.
+    const canReadPlatform = st => !st?.health || st.health.platform?.read === true
+    const canPublish = st => !st?.health || st.health.platform?.write === true
+    const criticalDisk = st => ['critical','unknown'].includes(st?.health?.storage?.level)
+    const lowDisk = st => criticalDisk(st) || st?.health?.storage?.level === 'low'
+    const healthCount = value => Number.isFinite(value) && value >= 0 ? value.toLocaleString() : '—'
+    const healthNotice = (st, fails) => {
+      const { storage, social, learning, learningBlocked, paused } = st?.health || {}
+      const free = Number.isFinite(storage?.freeBytes) ? '，剩余 ' + Math.floor(storage.freeBytes / 1048576).toLocaleString() + ' MiB' : ''
+      if (fails >= 3) return ['连接中断', '状态无法确认。以下为上次快照，请检查 DSH 连接。', 'stop']
+      if (storage?.level === 'unknown') return ['无法检查剩余空间', '请检查运行目录。写入任务已暂停。', 'stop']
+      if (criticalDisk(st)) return ['磁盘空间不足' + free, '请腾出空间，检查未保存的进度。暂不启动新的写入任务。', 'stop']
+      if (Number(st?.sendReview?.unknown) > 0) return ['有 ' + st.sendReview.unknown + ' 条发送结果待核对', '请在官方客户端核对结果。不会自动重发。', 'warn']
+      if (storage?.level === 'low') return ['磁盘空间偏低' + free, '请检查运行目录所在的磁盘，暂缓下载与视频制作。', 'warn']
+      if (st?.health?.errors?.length) return ['部分记录暂不可读', '保留了原始记录。请检查运行目录和文件完整性。', 'warn']
+      const learningPaused = learning?.paused ?? paused
+      if (learning?.full) return ['学习队列已满', learningPaused ? '学习已暂停。可在学习页仅恢复学习，处理已有证据后才能接收新证据。'
+        : learningBlocked ? '请在学习页检查模型并处理已有证据。' : '仅暂停接收新证据，已有队列仍可处理。', 'warn']
+      if (paused && !learningPaused) return ['已单独恢复学习', '收件、手记和表情补审仍暂停。', 'quiet']
+      if (learningBlocked || canReadPlatform(st) && social?.blocked) return [(learningBlocked ? '学习' : '收件') + '线路暂停', '请检查原模型线路。原因不明时，请勿重复执行。', 'warn']
+      if (paused && !canReadPlatform(st)) return ['从一句原文开始', '翻一翻样例，或换成你的材料。独立任务暂停中，不影响本地摘录。', 'quiet']
+      if (paused) return ['独立任务已暂停', '收件、学习、手记和表情补审暂停。会话、后台浏览和视频另行控制。', 'quiet']
+      if (st?.feiyu?.active || st?.bgBusy) return [st.feiyu?.active ? '会话运行中' : '后台运行中', '查看运行记录了解最新进展。独立任务可单独暂停。', 'live']
+      if (!canReadPlatform(st)) return ['今天想一起读什么？', '选择样例或贴一段自己的文字，摘出一句，留下一个问题。', 'quiet']
+      return ['浏览空闲', '会话和后台可分别启动。', 'quiet']
+    }
+    function HealthDesk({ st, setSt, fails, openReview, onTab, patch }) {
+      const { platform, inbox = {}, social = {}, learning = {}, storage, learningBlocked, paused } = st.health
+      const learningOnly = paused && learning.paused === false
+      const [title, note, tone] = healthNotice(st, fails)
+      const [feedback, setFeedback] = React.useState('')
+      const [working, setWorking] = React.useState(false)
+      const [expanded, setExpanded] = React.useState(false)
+      const lock = React.useRef(false), mounted = React.useRef(true)
+      React.useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+      const toggle = async (nextPaused = !paused) => {
+        if (lock.current || fails >= 3 || typeof paused !== 'boolean') return
+        if (!nextPaused && !window.confirm('按已保存的开关恢复独立任务，可能处理收件、提交学习材料或图片给模型并产生费用。若仅需学习，请前往「记忆与素材 → 学习与记忆」。')) return
+        lock.current = true; setWorking(true); setFeedback('')
+        try {
+          const result = await jpost('/autonomy/pause', { paused: nextPaused })
+          if (result?.ok !== true || result.paused !== nextPaused) throw new Error(result?.error || '未收到状态确认，请稍后核对。')
+          setSt(prev => prev?.health ? { ...prev, health: { ...prev.health, paused: result.paused, learning: { ...prev.health.learning, paused: result.learning?.paused ?? result.learningPaused ?? (result.paused || prev.health.learning?.pauseReason === 'manual' && !prev.health.paused) } } } : prev)
+          if (mounted.current) setFeedback(result.paused ? '已暂停独立任务，正在执行的任务可能仍在收尾。' : '已解除手动暂停。其他保护与各项开关仍生效。')
+        } catch (e) { if (mounted.current) setFeedback(requestError(e, true) || '操作未确认，请核对状态。') }
+        finally { lock.current = false; if (mounted.current) setWorking(false) }
+      }
+      const sendUnknown = Number(st.sendReview?.unknown) > 0
+      const action = tone === 'stop' ? null : sendUnknown ? ['核对记录', openReview]
+        : learning.full || learningBlocked ? ['查看学习', () => onTab('learning')]
+        : canReadPlatform(st) && social.blocked || storage?.level === 'low' ? ['查看环境', () => onTab('other')]
+        : null
+      const last = social.lastSuccessAt && Number.isFinite(new Date(social.lastSuccessAt).getTime())
+        ? new Date(social.lastSuccessAt).toLocaleString('zh-CN', { hour12: false }) : '暂无成功记录'
+      return h('section', { 'data-bd-health': '', 'data-tone': tone, 'aria-label': '运行概况' },
+        tone === 'stop' || tone === 'warn' ? h('div', { 'data-bd-task-alert': '', role: 'status' },
+          h('div', {}, h('strong', {}, title), note),
+          action ? h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: action[1] }, action[0]) : null) : null,
+        h('details', { 'data-bd-task-details': '', open: expanded, onToggle: e => setExpanded(e.currentTarget.open) },
+          h('summary', {}, h('b', {}, '收件与独立任务'),
+            h('span', {}, (paused ? learning.paused === false ? '仅学习 · ' : '已暂停 · ' : '') + '近期收件 ' + healthCount(inbox.recent) + ' · 待提炼 ' + healthCount(learning.queued))),
+          h('div', { 'data-bd-task-body': '' },
+            !platform?.read ? h('p', {}, '当前未连接平台，可在「记忆与素材」使用本地共读。') : null,
+            h('p', {}, '收件 · 近期 ' + healthCount(inbox.recent) + '，历史 ' + healthCount(inbox.archived) + '，等待重试 ' + healthCount(inbox.retry) + '，需查看 ' + healthCount(inbox.attention)),
+            h('p', {}, '收件上次成功处理 · ' + last + (social.blocked ? ' · 线路暂停（' + String(social.code || 'UNKNOWN') + '）' : '')),
+            h('p', {}, '学习 · ' + ((learning.paused ?? paused) ? '已暂停 · ' : '') + '待提炼 ' + healthCount(learning.queued) + '，需处理 ' + healthCount(learning.stalled) + (learningBlocked ? ' · 线路暂停' : '')),
+            h('p', {}, '磁盘可用 · ' + (Number.isFinite(storage?.freeBytes) ? healthCount(Math.floor(storage.freeBytes / 1048576)) + ' MiB' : '未测量') + '　今日 token · ' + (Number.isFinite(st.tokensToday) ? healthCount(st.tokensToday) : '未计量')),
+            h('div', { 'data-bd-row': '' },
+              h('button', { 'data-bd-btn': '', 'data-sm': '', 'data-bd-pause-workers': '', disabled: working || fails >= 3 || typeof paused !== 'boolean' || Boolean(paused && lowDisk(st)), onClick: () => toggle() }, working ? '等待确认…' : learningOnly ? '恢复其他任务' : paused ? '恢复独立任务' : '暂停独立任务'),
+              learningOnly ? h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working || fails >= 3, onClick: () => toggle(true) }, '暂停全部独立任务') : null,
+              sendUnknown ? h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: openReview }, '查看待核对记录') : null),
+            h('p', {}, '仅控制收件、学习、手记与表情补审。恢复后按原开关运行，可能调用模型。会话、后台浏览和视频另行控制。'),
+            paused && lowDisk(st) ? h('p', {}, '运行盘可用空间达到 1 GiB 且允许写入后，再手动恢复。') : null,
+            feedback ? h('b', { role: 'status' }, feedback) : null),
+          expanded ? h(PetInboxPanel, { st, patch }) : null))
+    }
+
+    // These records stay in browser storage. A separate explicit request sends
+    // the visible current quote and question, never the comparison or note.
+    const readingSample = '早上七点，海边的礁石完全没入水中。\n傍晚我回到同一个观测点，白色的石尖正露在水面上。\n我在石阶画下一道水线，约好明天再来。'
+    const readingPrefix = 'deepmoyu:reading:v1:'
+    function localPassages(input) {
+      const rows = []
+      input.split(/\r\n?|\n/).forEach((line, n) => {
+        for (const sentence of line.match(/[^。！？!?]+[。！？!?]*|[。！？!?]+/gu) || []) {
+          const chars = Array.from(sentence.trim())
+          for (let i = 0; i < chars.length; i += 200) {
+            const quote = chars.slice(i, i + 200).join('').trim()
+            if (quote) rows.push({ quote, line: n + 1 })
+          }
+        }
+      })
+      return rows
+    }
+    function readLocalNotes() {
+      const saved = []
+      let invalid = false
+      try {
+        const store = window.localStorage
+        for (let i = 0; i < store.length; i++) {
+          const key = store.key(i)
+          if (!key?.startsWith(readingPrefix)) continue
+          try {
+            const item = JSON.parse(store.getItem(key))
+            if (!item || typeof item.quote !== 'string' || !item.quote || item.quote.length > 400 || typeof item.question !== 'string' || item.question.length > 140 || typeof item.note !== 'string' || item.note.length > 240 || !Number.isInteger(item.line) || item.line < 1 || !Number.isFinite(item.at)) throw Error()
+            saved.push({ key, at: item.at, line: item.line, ordinal: Number.isSafeInteger(item.ordinal) && item.ordinal > 0 ? item.ordinal : null, quote: item.quote, question: item.question, note: item.note, sample: item.sample === true })
+          } catch { invalid = true }
+        }
+      } catch { return { saved: [], error: '浏览器禁用了本地存储。可临时阅读，无法保存留题。' } }
+      return { saved: saved.sort((a, b) => b.at - a.at), error: invalid ? '部分留题无法读取，已保留原记录。' : '' }
+    }
+    // The preview is the exact exported image. Its only input is the user's note.
+    function readingCard(text) {
+      const canvas = document.createElement('canvas')
+      canvas.width = 1080; canvas.height = 1080
+      const c = canvas.getContext('2d')
+      c.fillStyle = '#0e384a'; c.fillRect(0, 0, 1080, 1080)
+      c.fillStyle = '#b3ebd5'; c.font = 'bold 43px Georgia, serif'; c.fillText('DeepMoYu', 86, 117)
+      c.font = '32px sans-serif'; c.fillText('共读手记', 857, 113)
+      c.fillStyle = '#f4f6ed'; c.font = 'bold 47px "Microsoft YaHei", sans-serif'
+      const lines = []; let line = ''
+      for (const ch of Array.from(text.replace(/\s+/g, ' ').trim())) {
+        if (c.measureText(line + ch).width > 897) { lines.push(line); line = '' }
+        line += ch
+      }
+      if (line) lines.push(line)
+      if (!lines.length || lines.length > 8) throw Error('请将卡片文字精简至 8 行以内。')
+      lines.forEach((value, i) => c.fillText(value, 87, 520 + (i - (lines.length - 1) / 2) * 78))
+      c.fillStyle = '#1b6270'; c.beginPath(); c.moveTo(0, 892); c.bezierCurveTo(340, 1020, 788, 725, 1080, 876); c.lineTo(1080, 1080); c.lineTo(0, 1080); c.fill()
+      c.fillStyle = '#d9f4ed'; c.font = '30px sans-serif'; c.fillText('鲸鱼摸鱼  /  本地排版 · 读者笔记', 86, 993)
+      return canvas.toDataURL('image/png')
+    }
+    function ReadingReply({ model, quote, question, disabled }) {
+      const [busy, setBusy] = React.useState(false), [reply, setReply] = React.useState(null)
+      const flight = React.useRef(null)
+      React.useEffect(() => () => { flight.current?.abort(); flight.current = null }, [])
+      const ask = async () => {
+        if (flight.current || disabled || !model) return
+        if (!window.confirm('将这句原文和当前问题交给 ' + model + '，可能产生费用。不会提交其他段落或笔记。确认有权处理并继续？')) return
+        const controller = new AbortController()
+        flight.current = controller; setBusy(true); setReply(null)
+        const timeout = setTimeout(() => {
+          if (flight.current !== controller) return
+          controller.abort(); flight.current = null; setBusy(false); setReply({ error: '等待超过 50 秒，已请求取消，未自动重试。' })
+        }, 50000)
+        try {
+          const result = await asJson(await fetch(API + '/reading/ask', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ model, quote, question, confirm: true }), signal: controller.signal }))
+          if (!controller.signal.aborted) setReply(result)
+        } catch { if (!controller.signal.aborted) setReply({ error: '未收到回复，请检查模型与连接。不会自动重试。' }) }
+        finally { clearTimeout(timeout); if (flight.current === controller) { flight.current = null; setBusy(false) } }
+      }
+      return h('div', { 'data-bd-read-group': '' },
+        h('div', { 'data-bd-row': '' }, h('button', { type: 'button', 'data-bd-btn': '', 'data-sm': '', disabled: disabled || !model || busy,
+          onClick: ask }, busy ? '鲸鱼在读…' : '听听鲸鱼怎么想'),
+          busy ? h('button', { type: 'button', 'data-bd-btn': '', 'data-sm': '', onClick: () => { flight.current?.abort(); flight.current = null; setBusy(false); setReply({ error: '已请求取消。在途用量可能仍会计费。' }) } }, '取消共读') : null,
+          h('span', { 'data-bd-note': '' }, model ? '确认后仅发送原句与问题，可能计费。' : '可在运行设置选择会话模型。')),
+        reply ? h('div', { 'data-bd-msg': '', role: 'status', style: { overflowWrap: 'anywhere', whiteSpace: 'pre-wrap' } },
+          reply.ok ? '鲸鱼的看法 · AI 生成 · ' + (reply.tokens == null ? '未计量' : reply.tokens + ' token') + ' ' + reply.answer : reply.error || '暂时无法共读。') : null)
+    }
+    // Deliberately literal matching. No embedding, background call or inferred
+    // meaning. Count different adjacent character pairs, stable source order on ties.
+    function localCandidate(passages, question, skip = -1) {
+      const pairs = new Set()
+      for (const word of question.toLowerCase().match(/[\p{L}\p{N}]+/gu) || []) {
+        const chars = Array.from(word)
+        for (let i = 1; i < chars.length; i++) pairs.add(chars[i - 1] + chars[i])
+      }
+      if (!pairs.size) return null
+      const terms = [...pairs]
+      let best = null
+      for (let i = 0; i < passages.length; i++) {
+        if (i === skip) continue
+        const line = passages[i].quote.toLowerCase()
+        const hits = terms.filter(pair => line.includes(pair))
+        if (hits.length && (!best || hits.length > best.hits.length)) best = { index: i, hits }
+        if (hits.length === terms.length) break
+      }
+      return best
+    }
+    function TrialFeedback({ version }) {
+      const [task, setTask] = React.useState('第一次摘录')
+      const [outcome, setOutcome] = React.useState('顺利完成')
+      const [seconds, setSeconds] = React.useState('未计时')
+      // Never serialize the status snapshot or accept notes, URLs, identities or free text.
+      const select = (title, values, value, onChange) => h('label', { 'data-bd-feedback-option': '' }, title,
+        h('select', { 'aria-label': title, value, onChange: e => { if (values.includes(e.target.value)) onChange(e.target.value) } },
+          ...values.map(v => h('option', { key: v, value: v }, v))))
+      const v = /^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(String(version)) ? String(version) : '本地版'
+      const template = ['DeepMoYu ' + v, '体验项目　' + task, '完成情况　' + outcome, '自报耗时　' + seconds,
+        '复现步骤（请用样例说明，勿附私人内容）', '我希望看到的结果'].join('\n')
+      return h('details', { 'data-bd-local-tools': '', 'data-bd-local-feedback': '' },
+        h('summary', {}, '试用反馈 · 生成本地模板'),
+        h('div', { 'data-bd-read-group': '' },
+          h('div', { 'data-bd-row': '' },
+            select('体验项目', ['第一次摘录','找出停因','跨日追问','原句对照','分享卡片','AI 共读'], task, setTask),
+            select('完成情况', ['顺利完成','需要帮助','没有完成'], outcome, setOutcome),
+            select('自报耗时', ['未计时','5 秒以内','6 至 30 秒','31 至 60 秒','超过 60 秒'], seconds, setSeconds)),
+          h('pre', {}, template),
+          h('p', {}, '只下载以上内容。不会读取笔记、附带日志或自动上传。'),
+          h('div', {}, h('a', { download: 'DeepMoYu-试用反馈.txt', href: 'data:text/plain;charset=utf-8,' + encodeURIComponent(template), 'data-bd-btn': '', 'data-sm': '' }, '下载反馈模板'))))
+    }
+    function LocalReader({ readOnly, model, offline }) {
+      const [page, setPage] = React.useState('read')
+      const [draft, setDraft] = React.useState('')
+      const [sample, setSample] = React.useState(true)
+      const [passages, setPassages] = React.useState(() => localPassages(readingSample))
+      const [index, setIndex] = React.useState(1)
+      const [lineInput, setLineInput] = React.useState('')
+      const [note, setNote] = React.useState('')
+      const [question, setQuestion] = React.useState('')
+      const [book, setBook] = React.useState(null)
+      const [message, setMessage] = React.useState('')
+      const [image, setImage] = React.useState('')
+      const [undo, setUndo] = React.useState('')
+      const [anchor, setAnchor] = React.useState(null)
+      const [thread, setThread] = React.useState(null)
+      const [reason, setReason] = React.useState('样例把早晨和傍晚放在一起。这句记录了变化，适合回到第一句核对。')
+      const current = passages[index]
+      const button = (text, click, disabled = false, primary = false) => h('button', { type: 'button', 'data-bd-btn': '', 'data-sm': '', 'data-primary': primary ? '' : undefined, disabled, onClick: click }, text)
+      const row = (...children) => h('div', { 'data-bd-row': '' }, ...children)
+      const changePage = to => {
+        if (page === 'paste' && to !== 'paste') setThread(null)
+        setPage(to); setImage(''); setMessage('')
+        if (to === 'book') setBook(readLocalNotes())
+      }
+      const canDiscard = () => !note.trim() || window.confirm('切换摘录会清空本句的意见，继续吗？')
+      const select = (n, why, carry = '') => {
+        setIndex(n); setReason(why); setLineInput(''); setMessage(''); setNote(''); setQuestion(carry); setImage(''); setUndo('')
+      }
+      const choose = (items, query, skip) => {
+        const match = localCandidate(items, query, skip)
+        if (match) {
+          select(match.index, '这句和问题都出现了「' + match.hits.slice(0, 3).join('」「') + '」。匹配依据是相同的连续两个字，是否能回答还需你判断。', query)
+        } else if (skip < 0) {
+          select(0, query ? '没有找到相同的连续两个字。先从第一句读起，问题仍保留。' : '从你粘贴的第一句开始。输入问题后，可以在这份材料中找相似字词。', query)
+        } else {
+          setMessage('其他句子没有相同的连续两个字。可以改写问题或换材料。')
+        }
+      }
+      const follow = item => {
+        if (!canDiscard()) return
+        if (draft.trim() && !window.confirm('将清空尚未摘录的草稿，继续选择新材料吗？')) return
+        setThread(item); setAnchor(null); setNote(''); setQuestion(''); setDraft(''); setUndo(''); changePage('paste')
+      }
+      const start = isSample => {
+        const items = localPassages(isSample ? readingSample : draft)
+        if (!items.length) { setMessage('没有可阅读的文字。'); return }
+        if (!canDiscard()) return
+        if (!thread && question.trim() && !window.confirm('更换材料将清空目前的问题，继续吗？')) return
+        setSample(isSample); setPassages(items); setAnchor(thread); setThread(null); changePage('read'); setDraft('')
+        if (isSample && !thread) select(1, '这句记录了傍晚的变化，可与第一句的早晨记录对照。')
+        else choose(items, thread?.question || '', -1)
+      }
+      const save = () => {
+        if (readOnly || !question.trim() && !note.trim()) return
+        const fresh = readLocalNotes()
+        if (fresh.error && !fresh.saved.length) { setMessage(fresh.error); return }
+        if (fresh.saved.length >= 3) { setMessage('已留三条。请先回看并移除一条，再保存新问题。'); return }
+        const item = { ...current, sample, ordinal: index + 1, at: Date.now(), note: note.trim(), question: question.trim() }
+        if (fresh.saved.some(v => v.quote === item.quote && v.question === item.question && v.note === item.note)) { setMessage('这条笔记已保存。'); return }
+        try {
+          const key = readingPrefix + item.at + '-' + Math.random().toString(36).slice(2)
+          window.localStorage.setItem(key, JSON.stringify(item))
+          setUndo(key); setMessage('已存入当前浏览器，可在「回看」中查看。')
+        } catch { setMessage('浏览器未能保存，草稿仍在本页。') }
+      }
+      const remove = key => {
+        if (!key?.startsWith(readingPrefix)) return
+        try {
+          window.localStorage.removeItem(key); setBook(readLocalNotes()); setMessage('已从当前浏览器移除。')
+          if (key === undo) setUndo('')
+          if (key === thread?.key) { setThread(null); setQuestion('') }
+          if (key === anchor?.key) { setAnchor(null); if (question === anchor.question) setQuestion('') }
+        } catch { setMessage('移除失败，请检查浏览器存储权限。') }
+      }
+      const preview = text => {
+        try { setImage(readingCard(text)); setMessage('') }
+        catch (err) { setMessage(err?.message || '生成预览失败。'); setImage('') }
+      }
+      const passage = (item, label = '') => h('div', { 'data-bd-quote': '' },
+        h('span', {}, label + (item.sample ? '《潮间带观察》 · 原创样例' : '粘贴的材料') + '　/　第 ' + item.line + ' 行' + (item.ordinal ? ' · 摘录 ' + item.ordinal : '')),
+        h('blockquote', {}, item.quote))
+      const textInput = (label, value, setter, max, placeholder) => h('textarea', { 'data-bd-input': '', 'aria-label': label, placeholder, rows: 2, maxLength: max, value, spellCheck: false, autoComplete: 'off',
+        onChange: e => { setter(e.target.value); setImage(''); setMessage('') } })
+      const step = i => { if (i !== index && i >= 0 && i < passages.length && canDiscard()) select(i, '手动定位到当前原句。', question) }
+      const compare = () => {
+        if (!canDiscard()) return
+        setAnchor({ ...current, sample, ordinal: index + 1 })
+        select((index + 1) % passages.length, '已固定上一条。翻页可更换当前原句。对照只在本页显示。', question)
+      }
+      return h('section', { 'data-bd-reader': '', 'aria-label': '本地共读' },
+        row(h('b', { 'data-bd-grow': '' }, '本地共读'),
+          h('div', { 'data-bd-segments': '', role: 'group', 'aria-label': '共读视图' },
+            ...[['read', '摘一句'], ['paste', '换材料'], ['book', '回看']].map(([id, label]) => h('button', { type: 'button', key: id, 'aria-pressed': page === id, onClick: () => changePage(id) }, label)))),
+        page === 'paste' ? h('div', { 'data-bd-read-group': '' },
+          h('p', {}, '最多 24,000 字符，按换行或句末标点分段，长句分为短摘录。不调用模型。'),
+          thread ? h('div', { 'data-bd-quote': '' }, h('span', {}, '接着 ' + new Date(thread.at).toLocaleDateString('zh-CN') + ' 的问题'),
+            h('blockquote', {}, thread.question), h('p', {}, '粘贴新材料后，按相同的连续两个字寻找线索，并保留旧原句作对照。'),
+            button('取消续读', () => setThread(null))) : null,
+          textInput('共读材料', draft, setDraft, 24000, '贴一段你想读的文字…'),
+          row(button('开始摘录', () => start(false), !draft.trim(), true), button('使用原创样例', () => start(true)), h('span', {}, draft.length.toLocaleString() + ' / 24,000')),
+          h('p', {}, '更换材料会清空未保存的摘录和意见。只粘贴有权处理的材料。'))
+        : page === 'book' ? h('div', { 'data-bd-read-group': '' },
+          h('p', {}, '最多保留三条，保存在当前浏览器的本地存储中。同站点、同浏览器配置下的其他人也能看到。'),
+          book?.error ? h('p', { role: 'alert' }, book.error) : null,
+          !book?.saved.length ? h('p', {}, '没有已保存的留题。先选一句原文，写下问题或自己的想法。') : null,
+          ...(book?.saved || []).map(item => h('article', { key: item.key, 'data-bd-local-entry': '' },
+            passage(item), item.question ? h('p', {}, '想追问　' + item.question) : null,
+            item.note ? h('p', {}, '我的想法　' + item.note) : null,
+            row(h('span', { 'data-bd-grow': '' }, new Date(item.at).toLocaleDateString('zh-CN')),
+              item.question ? button('带着问题读新材料', () => follow(item)) : null,
+              item.note && !readOnly ? button('预览分享卡', () => preview(item.note)) : null,
+              button('移除留题', () => { if (window.confirm('移除这条已保存的原句和笔记？')) { remove(item.key); setImage('') } })))))
+        : h('div', { 'data-bd-read-group': '' },
+          anchor ? h('div', { 'data-bd-source-pair': '' },
+            passage(anchor, anchor.at ? new Date(anchor.at).toLocaleDateString('zh-CN') + ' 留题 · ' : '已固定 · '),
+            passage({ ...current, sample, ordinal: index + 1 }, '当前 · ')) : passage({ ...current, sample, ordinal: index + 1 }),
+          anchor ? row(button('结束对照', () => { setAnchor(null); setReason('保留当前原句。') }), h('span', {}, '固定的一句仅供对照。确认共读时，模型将收到当前原句和输入框里的问题。')) : null,
+          h('p', {}, sample && index === 1 ? '样例问题　同一块礁石，为什么傍晚才露出来？仅凭今天的观察，还不能推测明天的潮位。' : '你会怎样理解这句原文？可以记下不同意见，或留个下次想弄清楚的问题。'),
+          row(button('上一句', () => step(index - 1), index === 0), button('下一句', () => step(index + 1), index === passages.length - 1),
+            h('span', { 'data-bd-grow': '', role: 'status', 'aria-atomic': true }, (index + 1) + ' / ' + passages.length),
+            passages.length > 8 ? h('label', {}, '跳到 ', h('input', { type: 'number', 'aria-label': '摘录序号', 'data-bd-input': '', style: { width: 82 }, min: 1, max: passages.length, value: lineInput, onChange: e => setLineInput(e.target.value) })) : null,
+            passages.length > 8 ? button('定位', () => step(Number(lineInput) - 1), !Number.isInteger(Number(lineInput)) || lineInput < 1 || lineInput > passages.length) : null),
+          row(!anchor && passages.length > 1 ? button('固定这句对照', compare) : null,
+            h('details', { 'data-bd-local-tools': '' }, h('summary', {}, '为什么是这句？'), h('p', {}, reason))),
+          h('div', { 'data-bd-note-fields': '' },
+            h('label', { 'data-bd-read-label': '' }, '我的想法', textInput('我的想法', note, setNote, 240, '写下不同看法…')),
+            h('label', { 'data-bd-read-label': '' }, '想追问的问题', textInput('想追问的问题', question, setQuestion, 140, '留待下次，翻页时保留…'))),
+          question.trim() && passages.length > 1 ? row(button('这句没回答，换条线索', () => { if (canDiscard()) choose(passages, question, index) }),
+            h('span', {}, '按字词在本材料里找，不调用模型。')) : null,
+          h(ReadingReply, { key: JSON.stringify([index, current.quote, question, model]), model, quote: current.quote, question, disabled: readOnly || offline }),
+          row(button('保存留题', save, readOnly || !note.trim() && !question.trim(), true),
+            undo ? button('撤销留题', () => remove(undo)) : null, button('预览分享卡', () => preview(note), readOnly || !note.trim())),
+          h('p', {}, readOnly ? '磁盘保护中，暂时无法保存或导出。' : '摘录和留题不调用模型。保存仅将本句和你的输入留在此浏览器，同站点可见。未保存内容离页清空。')),
+        message ? h('div', { 'data-bd-msg': '', role: 'status' }, message) : null,
+        image && !readOnly ? h('div', { 'data-bd-reading-card': '' }, h('img', { src: image, alt: '共读卡片预览' }),
+          h('div', {}, h('p', {}, '仅导出「我的想法」。请确认不含隐私或无权分享的内容。若使用了 AI，发布时请按平台要求声明。'),
+            row(h('a', { href: image, download: 'DeepMoYu-共读手记.png', 'data-bd-btn': '' }, '下载 PNG'), button('收起预览', () => setImage(''))))) : null)
+    }
+
     function PetStatusCard({ st, fails }) {
       const fy = (st && st.feiyu) || {}
       const tok = fy.tokens || {}
@@ -1474,6 +1862,7 @@ window.__ModuleLoader__.load({
         : (budget > 0 ? Math.max(0, budget - used) : null)
       const fmtTok = (n) => (Number(n) || 0).toLocaleString()
       const rows = [
+        ...(st?.health ? [['运行概况', healthNotice(st, fails)[0]], ['独立任务', st.health.paused ? st.health.learning?.paused === false ? '仅学习' : '已暂停' : '按各项设置执行']] : []),
         ['会话状态', fy.active ? '运行中' : '空闲'],
         ['运行轮次', fy.goal && fy.goal.rounds != null ? `${fy.goal.rounds} / ${fy.goal.maxRounds || '?'} 轮` : fy.source === 'manual' ? '手动刷站' : '—'],
         ['今日精选', `${Number(fy.pickedToday ?? (st && st.pickedToday) ?? 0)} / ${Number(st && st.config && st.config.perDay) || 0}`],
@@ -1512,7 +1901,7 @@ window.__ModuleLoader__.load({
         } catch (err) {
           if (active.current && lifetime.current === version) {
             missing.current = err?.status === 404 || /^HTTP 404\b/.test(String(err?.message || ''))
-            setError(missing.current ? '当前后端尚未加载此功能，请完整重启 DSH 后重试。' : String(err?.message || err))
+            setError(missing.current ? '当前后端尚未加载此功能，请完整重启 DSH 后重试。' : requestError(err))
           }
           return null
         } finally {
@@ -1525,7 +1914,15 @@ window.__ModuleLoader__.load({
         const timer = interval ? setInterval(() => { if (!document.hidden) reload() }, interval) : null
         return () => { active.current = false; lifetime.current++; if (timer !== null) clearInterval(timer) }
       }, [path, interval, reload])
-      return { data, error, loading, reload, active }
+      // Retire any poll started before a confirmed mutation. Its stale response
+      // must not overwrite the receipt or swallow the requested refresh.
+      const afterChange = patch => {
+        if (!active.current || currentPath.current !== path) return
+        lifetime.current++; inFlight.current = false; setLoading(false)
+        if (patch) { setData(previous => ({ ...previous, ...patch })); setError('') }
+        else return reload(true)
+      }
+      return { data, error, loading, reload, active, afterChange }
     }
     const autonomyMetric = (label, value) => h('span', { key: label }, h('b', {}, value != null && Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : '—'), label)
     function PetInboxPanel({ st, patch }) {
@@ -1543,15 +1940,15 @@ window.__ModuleLoader__.load({
         } catch (err) { if (status.active.current) setActionError(String(err?.message || err)) }
         finally { lock.current = false; if (status.active.current) setWorking(false) }
       }
-      const labels = { discovered: '已收件', needs_context: '补充上下文中', ready: '待回复', sending: '正在回复', retry_wait: '等待重试', sent: '已回复', needs_attention: '需核对', excluded: '已排除' }
+      const labels = { discovered: '已收件', needs_context: '补充上下文中', ready: '候选消息', sending: '正在回复', retry_wait: '等待重试', sent: '已回复', needs_attention: '需核对', excluded: '已排除' }
       const channels = { dm: '私信', received: '收到的回复', video: '视频评论', opus: '动态评论' }
       const rows = Array.isArray(page.data?.items) ? page.data.items : []
       return h('section', { 'data-bd-sec': '', 'data-bd-inbox-panel': '' },
-        h('div', { 'data-bd-row': '' }, h('div', { 'data-bd-h': '', 'data-bd-grow': '' }, h('b', {}, '有人在等回复')),
-          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working, onClick: sync }, working ? '正在检查…' : '检查新消息')),
-        h('div', { 'data-bd-autonomy-metrics': '' }, autonomyMetric('待处理', summary.pending), autonomyMetric('已回复', counts.sent), autonomyMetric('需核对', summary.attention)),
-        h(ToggleRow, { label: '自动处理收件待办', on: cfg.inboxAutoReply !== false, disabled: working,
-          note: '持续检查私信、视频评论和动态评论；按各通道已有授权回复，失败项保留在待办中。', onChange: value => patch({ inboxAutoReply: value }, '自动处理收件待办') }),
+        h('div', { 'data-bd-row': '' }, h('div', { 'data-bd-h': '', 'data-bd-grow': '' }, h('b', {}, '收件记录')),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working || !canReadPlatform(st) || st?.health?.paused || criticalDisk(st), onClick: sync }, working ? '正在检查…' : '检查新消息')),
+        h('div', { 'data-bd-autonomy-metrics': '' }, ...(st?.health?.inbox ? [autonomyMetric('近期候选', st.health.inbox.recent), autonomyMetric('历史记录', st.health.inbox.archived)] : [autonomyMetric('待处理', summary.pending)]), autonomyMetric('已回复', counts.sent), autonomyMetric('需核对', summary.attention)),
+        h(ToggleRow, { label: '自动处理收件待办', on: cfg.inboxAutoReply !== false, disabled: working || !canPublish(st),
+          note: !canPublish(st) ? '旧设置不生效。历史记录供本地查阅，不补发消息。' : '按各通道授权检查近期消息。历史记录仅供回看。', onChange: value => patch({ inboxAutoReply: value }, '自动处理收件待办') }),
         status.error || page.error || actionError ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, actionError || page.error || status.error,
           h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => { status.reload(true); page.reload(true) } }, '重新读取收件箱')) : null,
         !page.data && !page.error ? h('div', { 'data-bd-note': '', role: 'status' }, '正在读取收件待办…') : null,
@@ -1568,33 +1965,134 @@ window.__ModuleLoader__.load({
           page.data?.next_cursor ? h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => { setHistory([...history, cursor]); setCursor(String(page.data.next_cursor)) } }, '下一页收件') : null))
     }
 
-    function PetAutonomyStatus({ kind, st, patch }) {
-      const resource = usePageResource('/autonomy'), [working, setWorking] = React.useState(false), [actionError, setActionError] = React.useState('')
-      const lock = React.useRef(false), cfg = st?.config || {}, data = resource.data?.[kind === 'learning' ? 'learning' : 'stickerReview'] || {}
-      const run = async () => {
-        if (lock.current) return
-        lock.current = true; setWorking(true); setActionError('')
+    function PetAutonomyStatus({ kind, st, setSt, patch, busy }) {
+      const [modelDraft, setModelDraft] = React.useState(null)
+      const [confirmRetry, setConfirmRetry] = React.useState(false)
+      const [notice, setNotice] = React.useState('')
+      const retryStalled = async () => {
+        if (working || lock.current) return
+        if (!confirmRetry) { setConfirmRetry(true); return }
+        lock.current = true; setWorking(true); setConfirmRetry(false); setActionError(''); setNotice('')
         try {
-          const result = await jpost('/autonomy/tick', { task: kind === 'learning' ? 'learning' : 'stickers' })
-          if (!result?.ok) throw new Error(result?.error || '本次处理未完成')
-          if (resource.active.current) await resource.reload(true)
-        } catch (err) { if (resource.active.current) setActionError(String(err?.message || err)) }
+          const result = await jpost('/learning/retry-stalled', { confirm: true })
+          if (!result?.ok) throw new Error(result?.error || '重新排队失败')
+          if (!resource.active.current) return
+          setNotice('已重新排队 ' + Number(result.requeued || 0) + ' 项，等待下一次任务处理。')
+          await resource.afterChange()
+        } catch (error) { if (resource.active.current) setActionError(requestError(error, true)) }
         finally { lock.current = false; if (resource.active.current) setWorking(false) }
       }
+      const resource = usePageResource('/autonomy'), [working, setWorking] = React.useState(false), [actionError, setActionError] = React.useState('')
+      const lock = React.useRef(false), cfg = st?.config || {}, data = resource.data?.[kind === 'learning' ? 'learning' : 'stickerReview'] || {}
       const learning = kind === 'learning'
+      const models = Array.isArray(st?.models) ? st.models.filter(m => m?.id) : []
+      const saved = cfg.learnReviewModelId || '', selected = modelDraft ?? saved
+      const changed = learning && selected.trim() !== saved
+      const effective = saved || cfg.backgroundModelId || cfg.modelId || (data.selectedModel ? '' : data.model) || ''
+      const current = !learning || data.model === undefined || data.model === effective
+      const learningBlocked = current && (data.blocked ?? st?.health?.learningBlocked)
+      const modelLocked = Boolean(working || busy || data.running || st?.learnReview?.running)
+      const paused = learning ? data.paused ?? st?.health?.learning?.paused ?? resource.data?.paused ?? st?.health?.paused : st?.health?.paused
+      const pauseReason = data.pauseReason ?? st?.health?.learning?.pauseReason ?? st?.health?.pauseReason
+      const resumeUnavailable = lowDisk(st) || pauseReason === 'control-unreadable' || changed || !current || !effective || data.canStart === false
+      const pauseHint = pauseReason === 'control-unreadable' ? '无法读取暂停设置，请检查运行目录与写入权限。'
+        : lowDisk(st) ? '请先腾出至少 1 GiB 可用空间，再恢复学习。'
+        : changed ? '请先保存学习模型。' : !effective ? '请先选择学习模型。' : !current ? '学习模型已变更，请刷新状态。'
+        : '仅恢复学习，其他任务保持原状态。按下方设置处理已有材料，可能产生模型费用。'
+      const canRun = !paused && !criticalDisk(st) && !working && !data.running && (!learning ||
+        Boolean(resource.data && !resource.error && current && !changed && !modelLocked && data.canStart !== false))
+      const toggleLearning = async () => {
+        if (lock.current || working || busy || paused && resumeUnavailable) return
+        if (paused && !window.confirm('仅恢复学习？将按已开启的提炼和审核设置，把已有公开材料提交给 ' + effective + '，可能产生模型费用。收件、手记和表情补审保持原状态。')) return
+        lock.current = true; setWorking(true); setNotice(''); setActionError(''); setConfirmRetry(false)
+        try {
+          const result = await jpost('/learning/pause', paused ? { paused: false, model: effective } : { paused: true })
+          if (!result?.ok || result.paused !== !paused) throw new Error(result?.error || '未能确认学习状态，请刷新核对。')
+          if (!resource.active.current) return
+          const next = result.learning || { ...data, paused: result.paused, pauseReason: result.paused ? 'manual' : '' }
+          resource.afterChange({ learning: next })
+          setSt(prev => prev?.health ? { ...prev, health: { ...prev.health, learning: { ...prev.health.learning, paused: result.paused, pauseReason: next.pauseReason } } } : prev)
+          if (!result.paused) setNotice(next.blocked ? '已解除学习暂停。请检查学习模型，然后点击「处理学习队列」重试。' : '已恢复学习。可等待自动处理，或点击「处理学习队列」处理一批。')
+        } catch (error) {
+          if (resource.active.current) setActionError(error?.status === 404 ? '此版本未加载单独学习控制，请完整重启 DSH。' : requestError(error, true))
+        } finally { lock.current = false; if (resource.active.current) setWorking(false) }
+      }
+      const historyDate = at => at && Number.isFinite(new Date(at).getTime())
+        ? ' · ' + new Date(at).toLocaleString('zh-CN', { hour12: false }) : ''
+      const saveLearningModel = async () => {
+        if (!changed || lock.current || modelLocked) return
+        lock.current = true; setWorking(true); setActionError(''); setConfirmRetry(false); setNotice('')
+        try {
+          if (!(await patch({ learnReviewModelId: selected.trim() }, '学习模型')) || !resource.active.current) return
+          setModelDraft(null)
+          await resource.afterChange()
+        } finally { lock.current = false; if (resource.active.current) setWorking(false) }
+      }
+      const learningPicker = () => {
+        const input = { 'data-bd-input': '', 'aria-label': '学习模型', value: selected, disabled: modelLocked,
+          onChange: e => { setModelDraft(e.target.value); setNotice(''); setConfirmRetry(false); setActionError('') } }
+        return h('div', { 'data-bd-learning-model': '' },
+          h('div', { 'data-bd-row': '' },
+            h('label', { 'data-bd-field': '', 'data-bd-grow': '', style: { minWidth: 0, flex: '1 1 190px' } },
+              h('span', { 'data-bd-label': '' }, '学习模型'),
+              models.length ? h('select', input,
+                h('option', { value: '' }, '跟随后台模型'),
+                selected && !models.some(m => m.id === selected) ? h('option', { value: selected }, selected + '（清单外）') : null,
+                ...models.map(m => h('option', { key: m.id, value: m.id }, m.label || m.id)))
+              : h('input', { ...input, type: 'text', maxLength: 200, placeholder: 'provider/model，留空 = 跟随后台模型' })),
+            changed ? h('button', { 'data-bd-btn': '', 'data-sm': '', 'data-primary': '', type: 'button', disabled: modelLocked, onClick: saveLearningModel }, '保存学习模型') : null),
+          h('div', { 'data-bd-note': '', style: { overflowWrap: 'anywhere' } },
+            changed ? '保存后，下一次提炼和审核会使用新设置，可能产生模型费用。'
+              : '提炼和审核共用' + (effective ? ' · ' + effective : '同一个模型') + '。记忆检索在本地完成。'))
+      }
+      const run = async () => {
+        if (lock.current || !canRun) return
+        lock.current = true; setWorking(true); setActionError(''); setNotice(''); setConfirmRetry(false)
+        try {
+          const result = await jpost('/autonomy/tick', learning ? { task: 'learning', model: effective } : { task: 'stickers' })
+          if (!result?.ok) throw new Error(result?.error || result?.extraction?.error || result?.review?.error || '本次处理未完成')
+          if (learning && resource.active.current) {
+            const reasons = [result.reason, result.extraction?.reason, result.review?.reason]
+            setNotice(reasons.includes('daily-budget') ? '已达到今日学习预算或次数上限，未完成的任务将保留。'
+              : reasons.includes('busy') ? '学习任务正在运行，请稍后查看。'
+              : reasons.includes('model-blocked') ? '学习任务暂不可用，请检查模型与预算。'
+              : result.extraction?.skipped && result.review?.skipped ? '当前没有可处理的任务，请检查自动提炼、审核开关或停滞项。'
+              : '本次学习处理已完成。')
+          }
+        } catch (err) { if (resource.active.current) setActionError(requestError(err, true)) }
+        finally { if (resource.active.current) await resource.afterChange(); lock.current = false; if (resource.active.current) setWorking(false) }
+      }
       return h('section', { 'data-bd-sec': '', 'data-bd-span': '2', 'data-bd-autonomy-panel': kind },
         h('div', { 'data-bd-row': '' }, h('div', { 'data-bd-h': '', 'data-bd-grow': '' }, h('b', {}, learning ? '从阅读里学到东西' : '把旧表情重新看一遍')),
-          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working || data.running, onClick: run }, working ? '正在处理…' : learning ? '处理学习队列' : '补审旧表情')),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: !canRun, onClick: run }, working ? '正在处理…' : learning ? '处理学习队列' : '补审旧表情')),
+        learning ? h('div', { 'data-bd-learning-setup': '' }, learningPicker(),
+          typeof paused === 'boolean' ? h('div', { 'data-bd-row': '', 'data-bd-learning-control': '', 'data-paused': paused ? '' : undefined },
+          h('div', { 'data-bd-grow': '' },
+            h('b', {}, paused ? '学习已暂停' : data.running ? '学习处理中' : '学习已启用'),
+            paused ? h('div', { 'data-bd-note': '' }, pauseHint) : null),
+          h('button', { type: 'button', 'data-bd-btn': '', 'data-sm': '', 'data-primary': paused ? '' : undefined,
+            disabled: working || Boolean(busy) || (paused && (!resource.data || !!resource.error || resumeUnavailable)), onClick: toggleLearning }, paused ? '仅恢复学习' : '暂停学习')) : null) : null,
         h(ToggleRow, { label: learning ? '阅读后自动提炼经验' : '自动补审旧表情', on: learning ? cfg.learningAutoCollect !== false : cfg.stickerAutoReview !== false,
           disabled: working, note: learning ? '从实际字幕和公开互动提炼候选，核对原文后进入待审；不会因为只看见标题就记成知识。'
             : '给旧图补上图意、情绪与适用场景；没有完成视觉审核的图片不冒充新审核结果。',
           onChange: value => patch({ [learning ? 'learningAutoCollect' : 'stickerAutoReview']: value }, learning ? '自动学习提炼' : '旧表情自动补审') }),
-        learning ? h('div', { 'data-bd-autonomy-metrics': '' }, autonomyMetric('待提炼', data.queued), autonomyMetric('已处理来源', data.completed), autonomyMetric('需处理', data.stalled))
+        learning ? h('div', { 'data-bd-autonomy-metrics': '' }, autonomyMetric('待提炼', data.queued), data.ready != null ? autonomyMetric('可提炼', data.ready) : null, autonomyMetric('停滞', data.stalled), autonomyMetric('已处理来源', data.completed))
           : h('div', { 'data-bd-note': '', role: 'status' }, !resource.data ? '正在读取补审状态…' : data.running ? '正在补审，一张张核对实际图片。' : `还有 ${Math.max(0, Number(data.pending) || 0)} 张等待视觉补审。`),
-        learning && data.lastResult ? h('div', { 'data-bd-note': '' }, `最近一次提炼：新增 ${Number(data.lastResult.added) || 0} 条，合并 ${Number(data.lastResult.merged) || 0} 条。` ) : null,
-        learning && data.lastReviewResult ? h('div', { 'data-bd-note': '' }, `最近一次审核：批准 ${Number(data.lastReviewResult.approved) || 0} 条，拒绝 ${Number(data.lastReviewResult.rejected) || 0} 条。`) : null,
-        resource.error || actionError || data.lastError ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, actionError || resource.error || String(data.lastError),
-          h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => resource.reload(true) }, '刷新处理状态')) : null)
+        learning && data.todayBudget && data.dailyLimit != null && data.dailyCallsLimit != null ? h('div', { 'data-bd-note': '' },
+          '今日学习 · 已预留 ' + Number(data.todayBudget.reservedTokens || 0) + ' / ' + data.dailyLimit + ' token · 已请求 ' + Number(data.todayBudget.calls || 0) + ' / ' + data.dailyCallsLimit + ' 次') : null,
+        learning && data.full ? h('div', { 'data-bd-note': '', 'data-bd-full-queue': '' }, '队列已满，仅暂停接收新证据。',
+          cfg.learningAutoCollect === false ? '开启自动提炼后再处理积压。' : '提炼成功后会腾出位置。',
+          data.refusedSinceStart > 0 ? '本次运行已拒收 ' + data.refusedSinceStart + ' 次。' : '') : null,
+        learning && data.stalled > 0 ? h('div', { 'data-bd-row': '' },
+          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: !canRun || learningBlocked || cfg.learningAutoCollect === false,
+            onClick: retryStalled }, confirmRetry ? '确认重新排队' : '重新排队停滞项'),
+          confirmRetry ? h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => setConfirmRetry(false) }, '取消') : null,
+          h('span', { 'data-bd-note': '' }, '仅重置停滞项的重试次数，不释放容量。' + (confirmRetry ? '后续处理可能产生模型费用。' : ''))) : null,
+        notice && !paused && !data.running ? h('div', { 'data-bd-note': '', role: 'status' }, notice) : null,
+        learning && data.lastResult ? h('div', { 'data-bd-note': '', 'data-bd-learn-history': '' }, '上次提炼' + historyDate(data.lastResult.at) + ' · 新增 ' + Number(data.lastResult.added || 0) + ' 条，合并 ' + Number(data.lastResult.merged || 0) + ' 条') : null,
+        learning && data.lastReviewResult ? h('div', { 'data-bd-note': '', 'data-bd-learn-history': '' }, '上次审核' + historyDate(data.lastReviewResult.at) + ' · 批准 ' + Number(data.lastReviewResult.approved || 0) + ' 条，拒绝 ' + Number(data.lastReviewResult.rejected || 0) + ' 条') : null,
+        resource.error || actionError || !current || data.lastError ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, actionError || resource.error || (!current ? '学习模型已变更，请刷新状态。' : requestError(data.lastError, true)),
+          h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: working || resource.loading, onClick: () => { setActionError(''); resource.reload(true) } }, '刷新处理状态')) : null)
     }
 
     function renderJournalMarkdown(text) {
@@ -1683,6 +2181,44 @@ window.__ModuleLoader__.load({
       }
       return h('svg', { 'data-bd-ico': name, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
         ...(paths[name] || paths.list).map((d, i) => h('path', { key: i, d })))
+    }
+
+    // 插画使用静态路径，独立于按钮与文字，不加载外部素材。
+    function Coastline() {
+      return h('svg', { 'data-bd-coast': '', viewBox: '0 0 640 88', fill: 'none', 'aria-hidden': true, focusable: 'false' },
+        h('circle', { cx: 403, cy: 43, r: 29, fill: '#f5d9ac' }),
+        h('path', { fill: '#d9e5dc', d: 'M0 79Q44 72 83 69C145 64 163 29 211 47S278 51 300 45Q318 39 346 52L397 66L467 45Q501 25 541 38T640 15V88H0Z' }),
+        h('path', { fill: '#bfd7d1', d: 'M28 82Q90 70 150 66T235 52Q247 46 273 55T355 64L437 70Q474 56 499 57C534 59 564 35 591 38L640 33V88H28Z' }),
+        h('path', { fill: '#eaf3eb', d: 'M0 83Q169 61 296 61L640 60V88H0Z' }),
+        h('path', { fill: '#bedbd6', d: 'M0 88Q70 74 209 72T371 71Q459 74 521 68T640 65V88Z' }),
+        h('path', { fill: '#94bdb9', d: 'M112 88Q139 77 205 76C277 75 296 87 385 82L541 75L640 80V88Z' }),
+        h('path', { stroke: '#ffffee', strokeWidth: 2, strokeLinecap: 'round', d: 'M366 64h60m-45 4h54m-40 5h18m-35 4h24m7 1h9m-29 5h16m-125-8h46m11-7h22m105 7h19M191 81h36' }),
+        h('path', { fill: '#78a59f', d: 'M469 73Q486 70 504 61T535 54Q551 46 578 54T640 53V75Z' }),
+        h('path', { fill: '#568985', d: 'M445 84Q485 83 508 75T554 65Q574 61 589 65T640 57V88H445Z' }),
+        h('path', { stroke: '#5f8b88', strokeWidth: 1.6, strokeLinecap: 'round', d: 'M274 28q8-1 12 5 2-7 9-9m12 13q5-1 9 3 2-5 7-6m-75 5q5 0 7 3 2-4 6-5' }),
+        h('path', { fill: '#fffbea', d: 'M525 57l3-27h9l3 26zM529 23h7v7h-7z' }),
+        h('path', { fill: '#d38561', d: 'M526 23l6.5-5 6.5 5zM527 38h11l1 5h-13z' }),
+        h('path', { stroke: '#426c6d', strokeWidth: 1.5, strokeLinecap: 'round', d: 'M532.5 18v-3M526 30h13m-10-6v5m7-5v5m-4 19v5' }),
+        h('path', { fill: '#598783', d: 'M541 55l6-15 6 14zm11-1 4-11 5 12zM505 62l4-13 5 10z' }))
+    }
+
+    function LaunchIllustration({ night }) {
+      return h('svg', { 'data-bd-vignette': '', viewBox: '0 0 144 86', fill: 'none', 'aria-hidden': true, focusable: 'false' },
+        night ? h('g', {},
+          h('path', { fill: '#e5b473', d: 'M96 10a17 17 0 1 0 19 22A17 17 0 0 1 96 10' }),
+          h('path', { fill: '#8096b0', d: 'M59 15l1.6 5.3L66 22l-5.4 1.7L59 29l-1.6-5.3L52 22l5.4-1.7zM123 11l1 3 3 1-3 1-1 3-1-3-3-1 3-1zM34 41l1 3 3 1-3 1-1 3-1-3-3-1 3-1z' }),
+          h('path', { fill: '#63829e', d: 'M68 69C71 47 46 54 41 32Q64 30 76 45Q83 31 105 35C101 52 78 49 83 69Z' }),
+          h('path', { fill: '#8baac1', d: 'M41 32Q54 47 68 49Q73 50 76 45Q64 30 41 32M76 45Q81 49 88 44L105 35Q83 31 76 45' }),
+          h('path', { stroke: '#9cb4c9', strokeWidth: 2, strokeLinecap: 'round', d: 'M56 59l-4-4m39 1 5-4m-35 4-2-4' }))
+        : h('g', {},
+          h('circle', { cx: 98, cy: 36, r: 18, fill: '#f3c78e' }),
+          h('path', { stroke: '#629b91', strokeWidth: 1.6, strokeLinecap: 'round', d: 'M72 13v46M32 29q5 0 8 4 1-5 7-6m-2-7q4 0 6 3 1-4 5-5' }),
+          h('path', { fill: '#d08460', d: 'M73 14l14 3-14 4z' }),
+          h('path', { fill: '#fffff8', stroke: '#8cb7aa', strokeLinejoin: 'round', d: 'M69 21Q54 34 45 52H69ZM76 27L94 52H76Z' }),
+          h('path', { fill: '#437971', d: 'M40 56H103L92 65H49Z' })),
+        h('path', { fill: night ? '#afc8dd' : '#a2d2c4', d: 'M0 65Q20 55 43 61T87 60Q110 54 144 60V78Q128 69 99 71T40 70Z' }),
+        h('path', { fill: night ? '#88a9c3' : '#72b2a4', d: 'M16 70Q35 61 60 66T101 68Q127 62 145 69V82Q122 72 98 75T52 73Z' }),
+        h('path', { stroke: '#fff', strokeWidth: 1.5, strokeLinecap: 'round', d: 'M36 67h13m30 5h20m9-8h16M61 69h6' }))
     }
 
     function SettingsAvatar() {
@@ -1906,7 +2442,7 @@ window.__ModuleLoader__.load({
               h('label', { 'data-bd-field': '', 'data-bd-grow': '' }, h('span', { 'data-bd-label': '' }, '想和她一起弄清什么？'),
                 h('input', { 'data-bd-input': '', 'aria-label': '留一个好奇的问题', maxLength: 80, value: question, placeholder: '例如：老电影里的雨声是怎么做出来的', disabled: Boolean(busy), onChange: event => setQuestion(event.target.value) })),
               h('button', { 'data-bd-btn': '', type: 'submit', disabled: disabled || !question.trim() }, working === 'open' ? '正在记下…' : '留个问题')),
-            h('div', { 'data-bd-note': '' }, '问题先留在本地。点「带着它去逛逛」会新开会话，沿用运行参数和发送权限。管理手帐只影响之后选题；当前探索请在运行控制中暂停。'),
+            h('div', { 'data-bd-note': '' }, !canReadPlatform(st) ? '平台探索未开放，已有的问题和收获可继续回看。' : '问题先留在本地。点「带着它去逛逛」会新开会话，沿用运行参数和发送权限。管理手帐只影响之后选题；当前探索请在运行控制中暂停。'),
             active ? h('div', { 'data-bd-note': '' }, '当前任务运行中，结束或暂停后再开启新的探索。') : null,
             !items.length && snapshot ? h('div', { 'data-bd-journal-empty': '' }, '手帐还是空的。有想追问的事，先留下来。') : null,
             ...items.map(item => h('article', { key: item.id, 'data-bd-curiosity-id': item.id },
@@ -1921,7 +2457,7 @@ window.__ModuleLoader__.load({
               item.notes?.length ? h('p', { 'data-bd-note': '' }, '最近拾光：' + String(item.notes.at(-1)?.text || '')) : null,
               h('div', { 'data-bd-row': '' },
                 h('span', { 'data-bd-note': '', 'data-bd-grow': '' }, `${Array.isArray(item.notes) ? item.notes.length : 0} 段有来源的笔记`),
-                h('button', { 'data-bd-btn': '', 'data-primary': '', 'data-bd-curiosity-explore': item.id, disabled: disabled || active || item.status !== 'active' || (st.toolScope?.checked && !st.toolScope.supported),
+                h('button', { 'data-bd-btn': '', 'data-primary': '', 'data-bd-curiosity-explore': item.id, disabled: disabled || !canReadPlatform(st) || criticalDisk(st) || active || item.status !== 'active' || (st.toolScope?.checked && !st.toolScope.supported),
                   onClick: () => onExplore(item.id) }, '带着它去逛逛')))))
             : h('div', { 'data-bd-journal-finds': '' },
               h('div', { 'data-bd-note': '' }, '这些是她读后写下的理解，带着视频出处；时间点供回看，不代表逐句核验。'),
@@ -1941,8 +2477,8 @@ window.__ModuleLoader__.load({
      * ⭐ 2026-10-27：旧的全页 Panel 已退役删掉 —— 它独有过的活动流水、出手节奏读数、
      *    判重账本概览、一键诊断都搬进了这张弹窗；弹窗现在是设置的**唯一**入口，
      *    回归断言由 devtools/render-modal.cjs 盯（debugParts 只剩 PetSettingsModal / PetRoot / PetFish）。 */
-    function PetSendReviewPanel({ st, patch, busy, say }) {
-      const [filter, setFilter] = React.useState('pending')
+    function PetSendReviewPanel({ st, patch, busy, say, focusUnknown }) {
+      const [filter, setFilter] = React.useState(focusUnknown ? 'unknown' : 'pending')
       const [working, setWorking] = React.useState('')
       const [error, setError] = React.useState('')
       const [snapshot, setSnapshot] = React.useState(null)
@@ -1958,7 +2494,7 @@ window.__ModuleLoader__.load({
         catch (e) { if (alive.current) setError(String(e?.message || e)) }
       }
       const decide = async (row, decision) => {
-        if (lock.current || row.state !== 'pending') return
+        if (lock.current || row.state !== 'pending' || decision === 'approve' && !canPublish(st)) return
         lock.current = true; setWorking(row.id); setError('')
         try {
           const result = await jpost('/send-review', { id: row.id, decision, expectedHash: row.hash })
@@ -1970,17 +2506,17 @@ window.__ModuleLoader__.load({
           if (alive.current) { await refresh(); setError(String(e?.message || e)) }
         } finally { lock.current = false; if (alive.current) setWorking('') }
       }
-      const visible = rows.filter(row => filter === 'all' || row.state === 'pending')
+      const visible = rows.filter(row => filter === 'all' || row.state === filter)
       return h('section', { 'data-bd-sec': '', 'data-bd-span': '2', 'data-bd-send-review': '' },
         h('div', { 'data-bd-h': '' }, h(PetIcon, { name: 'key' }), h('b', {}, '发送预览与审核'),
           Number(data.pending) > 0 ? h('span', { 'data-bd-badge': '' }, data.pending + ' 条待审') : null),
-        ToggleRow({ label: '发送前审核', on: Boolean(st?.config?.sendReview), disabled: Boolean(busy || working),
+        ToggleRow({ label: '发送前审核', on: Boolean(st?.config?.sendReview), disabled: !canPublish(st) || Boolean(busy || working),
           note: '开启后，鲸鱼摸鱼模式的评论、回复、私信、动态和成果投递进入待审队列。每次批准仅发送所选内容，发送权限、判重、节奏和风控限制保持生效。',
           onChange: value => patch({ sendReview: value }, '发送预览') }),
-        h('div', { 'data-bd-note': '' }, '默认关闭。关闭仅影响后续内容，已有待审内容仍需审核。发送结果不确定时标记为“待核对”，不自动重试。未指定配图的评论按纯文字审核；指定表情时，发送内容绑定预览图片的实际字节。'),
+        h('div', { 'data-bd-note': '' }, !canPublish(st) ? '已有内容可查看和拒绝。未取得最终回执的发送只供核对，不会自动重试。' : '默认关闭。关闭仅影响后续内容，已有待审内容仍需审核。发送结果不确定时标记为“待核对”，不自动重试。未指定配图的评论按纯文字审核；指定表情时，发送内容绑定预览图片的实际字节。'),
         h('div', { 'data-bd-row': '' },
           h('div', { 'data-bd-segments': '', role: 'group', 'aria-label': '发送预览筛选' },
-            ...[['pending', '待审核'], ['all', '全部记录']].map(([key, label]) => h('button', { key, type: 'button', 'aria-pressed': filter === key, onClick: () => setFilter(key) }, label))),
+            ...[['pending', '待审核'], ['unknown', '结果待核对'], ['all', '全部记录']].map(([key, label]) => h('button', { key, type: 'button', 'aria-pressed': filter === key, onClick: () => setFilter(key) }, label))),
           h('span', { 'data-bd-grow': '' }), h('button', { 'data-bd-btn': '', 'data-sm': '', disabled: Boolean(working), onClick: refresh }, '刷新预览')),
         error || data.error ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, error || data.error) : null,
         h('div', { 'data-bd-send-review-list': '', tabIndex: 0, 'aria-label': '发送预览内容', style: { maxHeight: '380px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px' } },
@@ -1992,7 +2528,7 @@ window.__ModuleLoader__.load({
             Array.isArray(row.args?.images) && row.args.images.length ? h('div', { 'data-bd-note': '' }, '动态附图：' + row.args.images.join('、')) : null,
             row.result?.error || row.result?.hint || row.error ? h('div', { 'data-bd-msg': '', 'data-warn': '' }, String(row.error || row.result?.hint || row.result?.error)) : null,
             row.state === 'pending' ? h('div', { 'data-bd-row': '' },
-              h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(working), onClick: () => decide(row, 'approve'), 'aria-label': '批准并发送：' + row.id }, working === row.id ? '正在处理…' : '批准并发送'),
+              h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(working) || !canPublish(st), onClick: () => decide(row, 'approve'), 'aria-label': '批准并发送：' + row.id }, working === row.id ? '正在处理…' : '批准并发送'),
               h('button', { 'data-bd-btn': '', disabled: Boolean(working), onClick: () => decide(row, 'reject'), 'aria-label': '拒绝发送：' + row.id }, '拒绝')) : row.state === 'unknown' ? h('div', { 'data-bd-note': '' }, '发送结果不确定。请在 B站核对；系统不自动重试。') : null))
             : h('div', { 'data-bd-empty': '' }, filter === 'pending' ? '暂无待审核内容。启用发送前审核后，新内容将进入此队列。' : '暂无发送审核记录。')))
     }
@@ -2031,7 +2567,6 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
   const learnInFlight = React.useRef(new Set())
   const learnPulling = React.useRef(false)
   const learnRequest = React.useRef(0)
-     const [reviewModelDraft, setReviewModelDraft] = React.useState(null)
    const [reviewBatchDraft, setReviewBatchDraft] = React.useState(null)
    const [reviewMinutesDraft, setReviewMinutesDraft] = React.useState(null)
    const [reviewBudgetDraft, setReviewBudgetDraft] = React.useState(null)
@@ -2041,11 +2576,10 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
     if (asrModelDraft === null) setAsrModelDraft(String(cfg.asrModel || 'small'))
     if (pythonPathDraft === null) setPythonPathDraft(String(cfg.pythonPath || 'python'))
     if (mirrorDirDraft === null) setMirrorDirDraft(String(cfg.mirrorDir || ''))
-     if (reviewModelDraft === null) setReviewModelDraft(String(cfg.learnReviewModelId || ''))
      if (reviewBatchDraft === null) setReviewBatchDraft(String(cfg.learnReviewBatchSize ?? 20))
      if (reviewMinutesDraft === null) setReviewMinutesDraft(String(cfg.learnReviewMinutes ?? 10))
      if (reviewBudgetDraft === null) setReviewBudgetDraft(String(cfg.learnReviewTokenBudget ?? 12000))
-  }, [cfg, asrModelDraft, pythonPathDraft, mirrorDirDraft, reviewModelDraft, reviewBatchDraft, reviewMinutesDraft, reviewBudgetDraft])
+  }, [cfg, asrModelDraft, pythonPathDraft, mirrorDirDraft, reviewBatchDraft, reviewMinutesDraft, reviewBudgetDraft])
 
   React.useEffect(() => {
     alive.current = true
@@ -2092,7 +2626,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       } catch (e) {
         if (!dead && alive.current && seq === learnRequest.current) {
           if (e?.status === 404) { missing = true; if (timer) clearInterval(timer) }
-          setLearnError(e?.status === 404 ? '学习记录接口不存在，请完整重启 DSH 后手动重新读取。' : String(e && e.message || e))
+          setLearnError(e?.status === 404 ? '学习记录接口不存在，请完整重启 DSH 后手动重新读取。' : requestError(e))
         }
       } finally {
         learnPulling.current = false
@@ -2118,7 +2652,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         const r = await jget('/memory?source=' + encodeURIComponent(memorySource) + '&filter=' + encodeURIComponent(memoryQuery) + '&offset=' + memoryOffset + '&limit=20')
         if (!r || r.ok === false || !Array.isArray(r.items)) throw new Error(r?.error || '记忆中心接口尚未加载，完整重启 DSH 后重试')
         if (!dead && alive.current && seq === memoryRequest.current) { setMemoryData(r); setMemoryError('') }
-      } catch (e) { if (!dead && alive.current && seq === memoryRequest.current) setMemoryError(String(e?.message || e)) }
+      } catch (e) { if (!dead && alive.current && seq === memoryRequest.current) setMemoryError(requestError(e)) }
     }, memoryQuery ? 220 : 0)
     return () => { dead = true; clearTimeout(timer); memoryRequest.current += 1 }
   }, [view, learningWorkspace, memorySource, memoryQuery, memoryOffset, memoryRefresh, st?.rev])
@@ -2197,7 +2731,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         : decision === 'reject' ? '已拒绝，审计记录保留' : '已移除该学习记录，审计记录保留'
       safeSay(text, 'good')
     } catch (e) {
-      if (alive.current) { setLearnError(String(e && e.message || e)); safeSay(String(e && e.message || e), 'warn') }
+      if (alive.current) { setLearnError(requestError(e, true)); safeSay(requestError(e, true), 'warn') }
     } finally {
       learnInFlight.current.delete(key)
       if (alive.current) {
@@ -2354,7 +2888,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const fresh = await jget('/status')
       if (alive.current && fresh?.ok) setSt(fresh)
     } catch (e) { if (alive.current) {
-      const text = String(e?.message || e)
+      const text = requestError(e, true)
       safeSay(text.includes('MEMORY_CHANGED_REFRESH_REQUIRED') ? '记录已发生变化，正在重新读取。请核对更新后的内容。' : text, 'warn')
       setMemoryError(text.includes('MEMORY_CHANGED_REFRESH_REQUIRED') ? '记录已变化，本次操作未执行。正在重新读取。' : text)
       setMemoryRefresh((n) => n + 1)
@@ -2491,45 +3025,36 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
   const reviewStatus = (st && st.learnReview) || {}
   const hasReviewBatch = Boolean(reviewStatus.id || reviewStatus.batchKey || reviewStatus.lastStartedAt || reviewStatus.lastFinishedAt
     || reviewStatus.running || reviewStatus.complete || reviewStatus.lastError || Number(reviewStatus.count) > 0 || Number(reviewStatus.approved) > 0 || Number(reviewStatus.rejected) > 0)
-  const reviewModels = Array.isArray(st && st.models) ? st.models : []
   const reviewCard = h('div', { 'data-bd-review-controls': '' },
     h('div', { 'data-bd-row': '', 'data-bd-toggle': '' },
       h('div', { 'data-bd-grow': '' },
         h('div', { 'data-bd-label': '' }, '自动审核待审内容'),
         h('div', { 'data-bd-note': '' }, '模型逐条审核学习记录，证据不足时拒绝或保留待审。此过程不发送 B站内容。')),
       switchControl(readSwitch('learnAutoReview'), Boolean(busy), (v) => saveConfig({ learnAutoReview: v }, '自动审核学习队列'))),
-    h('details', { 'data-bd-advanced': '' }, h('summary', {}, '模型与审核参数'), h('div', {},
-    h('div', { 'data-bd-row': '' },
-      h('span', { 'data-bd-label': '', 'data-bd-grow': '' }, '审核模型'),
-      reviewModels.length ? h('select', { 'data-bd-input': '', 'aria-label': '审核模型', value: reviewModelDraft === null ? '' : reviewModelDraft, onChange: (e) => setReviewModelDraft(e.target.value) },
-        h('option', { value: '' }, '跟随后台模型'),
-        reviewModelDraft && !reviewModels.some((m) => m.id === reviewModelDraft) ? h('option', { value: reviewModelDraft }, reviewModelDraft + '（清单外）') : null,
-        reviewModels.map((m) => h('option', { key: m.id, value: m.id }, m.label || m.id)))
-        : h('input', { 'data-bd-input': '', 'aria-label': '审核模型', value: reviewModelDraft === null ? '' : reviewModelDraft, placeholder: '留空 = 跟随后台模型', onChange: (e) => setReviewModelDraft(e.target.value) })),
+    h('details', { 'data-bd-advanced': '' }, h('summary', {}, '批量审核参数'), h('div', {},
     h('div', { 'data-bd-row': '' },
       h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, '每批最多'), h('input', { 'data-bd-input': '', type: 'number', min: 1, max: 50, value: reviewBatchDraft ?? '20', onChange: (e) => setReviewBatchDraft(e.target.value) })),
       h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, '最长分钟'), h('input', { 'data-bd-input': '', type: 'number', min: 1, max: 60, value: reviewMinutesDraft ?? '10', onChange: (e) => setReviewMinutesDraft(e.target.value) })),
       h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, 'token 预算'), h('input', { 'data-bd-input': '', type: 'number', min: 0, max: 5000000, step: 1000, value: reviewBudgetDraft ?? '12000', onChange: (e) => setReviewBudgetDraft(e.target.value) }))),
     h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: () => saveConfig({
-        learnReviewModelId: String(reviewModelDraft || '').trim(),
         learnReviewBatchSize: Math.max(1, Math.min(50, Number(reviewBatchDraft) || 20)),
         learnReviewMinutes: Math.max(1, Math.min(60, Number(reviewMinutesDraft) || 10)),
         learnReviewTokenBudget: Math.max(0, Math.min(5000000, Number(reviewBudgetDraft) || 0)),
       }, '模型审核设置') }, '保存审核设置'))) ,
     h('div', { 'data-bd-row': '' },
-      h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(busy) || Boolean(reviewStatus.running) || !Number(reviewStatus.pending || learnInfo.pending), onClick: async () => {
+      h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(busy) || Boolean(reviewStatus.running) || Boolean(st?.health?.learning?.paused ?? st?.health?.paused) || !Number(reviewStatus.pending || learnInfo.pending), onClick: async () => {
         setBusy('learn-review')
         try {
           const r = check(await jpost('/learn/review', {}), '启动模型审核失败')
           if (r.learnReview) setSt((old) => ({ ...old, learnReview: r.learnReview }))
           safeSay(r.started ? '模型审核已开始，完成后会写入运行日志。' : (r.message || '当前没有待审核内容。'), r.started ? 'good' : '')
-        } catch (e) { safeSay(String(e && e.message || e), 'warn') }
+        } catch (e) { safeSay(requestError(e, true), 'warn') }
         finally { setBusy('') }
       } }, reviewStatus.running ? '审核中…' : '开始批量审核'),
       reviewStatus.running ? h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: async () => {
         setBusy('learn-review-stop')
         try { const r = check(await jpost('/learn/review', { action: 'stop' }), '停止模型审核失败'); if (r.learnReview) setSt((old) => ({ ...old, learnReview: r.learnReview })); safeSay('模型审核已请求停止。', 'good') }
-        catch (e) { safeSay(String(e && e.message || e), 'warn') } finally { setBusy('') }
+        catch (e) { safeSay(requestError(e, true), 'warn') } finally { setBusy('') }
       } }, '停止审核') : null),
     hasReviewBatch ? h('div', { 'data-bd-row': '', 'data-bd-review-receipt': '' },
       h('span', { 'data-bd-badge': '', 'data-live': reviewStatus.running ? '' : undefined }, reviewStatus.running ? '审核中' : reviewStatus.complete ? '本批完成' : reviewStatus.lastError ? '本批未完成' : '未运行'),
@@ -2537,7 +3062,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       h('span', { 'data-bd-badge': '' }, '本批拒绝 ' + Number(reviewStatus.rejected || 0)),
       reviewStatus.remaining != null ? h('span', { 'data-bd-badge': '' }, '本批剩余 ' + Number(reviewStatus.remaining)) : null) : null,
     hasReviewBatch && reviewStatus.model ? h('div', { 'data-bd-note': '' }, (reviewStatus.running ? '正在使用：' : '最近使用：') + reviewStatus.model) : null,
-    reviewStatus.lastError ? h('div', { 'data-bd-msg': '', 'data-warn': '' }, '审核提示：' + reviewStatus.lastError) : null,
+    reviewStatus.lastError ? h('div', { 'data-bd-msg': '', 'data-warn': '' }, '审核提示：' + requestError(reviewStatus.lastError, true)) : null,
     !reviewStatus.running && Number(reviewStatus.nextRetryAt) > 0 ? h('div', { 'data-bd-note': '' }, '自动重试最早：' + formatTime(reviewStatus.nextRetryAt) + (reviewStatus.enabled ? '' : '（自动审核未开启）')) : null,
     h('div', { 'data-bd-note': '' }, reviewStatus.lastFinishedAt ? '上次结束：' + formatTime(reviewStatus.lastFinishedAt) : '后台自动审核：开启后处理待审队列，也可手动批量审核。'))
 
@@ -2625,11 +3150,11 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
     typeof st?.environment?.upgradeHint === 'string' && st.environment.upgradeHint.trim()
       ? h('div', { 'data-bd-msg': '', 'data-warn': '', 'data-bd-environment-upgrade': '', role: 'status', 'aria-live': 'polite', 'aria-label': '环境升级说明' }, st.environment.upgradeHint)
       : null,
-    h('div', { 'data-bd-note': '' }, '首次使用需安装主依赖并扫码登录。连接检查将验证登录状态和搜索接口。'),
+    h('div', { 'data-bd-note': '' }, canReadPlatform(st) ? '请先安装主依赖，再扫码登录并检查连接。仅在平台许可范围内使用。' : '缺少平台连接组件，请检查安装包并重启 DSH。本地共读无需登录。'),
     h('div', { 'data-bd-row': '' },
-      h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: onInstall }, icon('gear'), '安装主依赖'),
-      h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: onCheck }, icon('pulse'), '检查连接'),
-      h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(busy), onClick: onLoginStart }, icon('key'), '扫码登录'),
+      h('button', { 'data-bd-btn': '', disabled: Boolean(busy) || lowDisk(st), onClick: onInstall }, icon('gear'), '安装主依赖'),
+      h('button', { 'data-bd-btn': '', disabled: Boolean(busy) || !canReadPlatform(st), onClick: onCheck }, icon('pulse'), '检查连接'),
+      h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(busy) || !canReadPlatform(st), onClick: onLoginStart }, icon('key'), '扫码登录'),
       h('button', { 'data-bd-btn': '', disabled: Boolean(busy), title: '复制版本、环境、近期错误和日志摘要，用于故障排查', onClick: onDiag }, icon('dots'), busy === 'diag' ? '正在生成…' : '生成诊断信息')),
     login ? h('div', { 'data-bd-qr': '' },
       login.qr ? h('img', { src: login.qr, alt: 'B站扫码登录二维码' }) : h('div', { 'data-bd-msg': '', 'data-warn': '' }, '二维码没有生成，请先安装主依赖。'),
@@ -2654,7 +3179,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       h('input', { 'data-bd-input': '', 'aria-label': '主 Python 路径', value: pythonPathDraft === null ? '' : pythonPathDraft, onChange: (e) => setPythonPathDraft(e.target.value), placeholder: 'python 或 venv/python.exe' })),
     h('div', { 'data-bd-row': '' },
       h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: () => saveConfig({ asrModel: String(asrModelDraft || 'small'), pythonPath: String(pythonPathDraft || '').trim() }, 'ASR参数') }, '保存 ASR 参数'),
-      h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(busy), onClick: onInstallAsr }, icon('gear'), st && st.asrReady ? '转写已安装' : '安装转写')),
+      h('button', { 'data-bd-btn': '', 'data-primary': '', disabled: Boolean(busy) || lowDisk(st), onClick: onInstallAsr }, icon('gear'), st && st.asrReady ? '转写已安装' : '安装转写')),
     h('div', { 'data-bd-row': '' },
       h('span', { 'data-bd-badge': '', 'data-live': st && st.asrReady ? '' : undefined }, st && st.asrReady ? '转写环境就绪' : '转写环境未就绪'),
       h('span', { 'data-bd-badge': '', 'data-live': st && st.asrModelReady ? '' : undefined }, st && st.asrModelReady ? '模型已下载' : '模型未下载'),
@@ -2680,7 +3205,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       ...[['learned', '已学会'], ['review', '待审学习'], ['memory', '记忆检索']].map(([key, label]) => h('button', { key, type: 'button', 'data-bd-learning-workspace': key,
         'aria-pressed': learningWorkspace === key, onClick: () => { setLearningWorkspace(key); setLearnQ(null); setLearnOffset(0); setLearnError('') } }, label,
         key !== 'memory' ? h('span', { 'data-bd-note': '' }, ' · ' + Number(learnInfo[key === 'learned' ? 'approved' : 'pending'] || 0)) : null))) : null,
-    view === 'learning' ? h(PetAutonomyStatus, { kind: 'learning', st, patch }) : null,
+    view === 'learning' ? h(PetAutonomyStatus, { kind: 'learning', st, setSt, patch, busy }) : null,
     h('div', { 'data-bd-pet-grid': '', 'data-bd-other': '' },
       ...(view === 'learning' ? learningWorkspace !== 'memory' ? [learnCard()] : [memoryOverviewCard, memoryExplorerCard, soulCard] : [accountCard, updateCard, asrCard, mirrorCard, groundCard])))
 }
@@ -2945,7 +3470,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         h('div', { 'data-bd-pghead': '' }, h('div', {}, h('b', {}, '表情收藏'), h('p', {}, '管理表情收集、上传、审核和评论配图。'))),
         h('div', { 'data-bd-pet-grid': '', 'data-bd-sticker-controls': '' },
           h('section', { 'data-bd-sec': '' }, h('div', { 'data-bd-h': '' }, h('b', {}, '表情收集')),
-            ToggleRow({ label: '从评论区自动收集', on: Boolean(cfg.stickerAutoCollect), disabled, note: '读取评论时，按设定概率收集附图。相同图片不重复收集；收满后，关掉人工审核时新图分数更高会顶掉最低分的那张。', onChange: (v) => patch({ stickerAutoCollect: v }, '自动收集表情') }),
+            ToggleRow({ label: '从评论区自动收集', on: canReadPlatform(st) && Boolean(cfg.stickerAutoCollect), disabled: disabled || !canReadPlatform(st), note: '读取评论时，按设定概率收集附图。相同图片不重复收集；收满后，关掉人工审核时新图分数更高会顶掉最低分的那张。', onChange: (v) => patch({ stickerAutoCollect: v }, '自动收集表情') }),
             h('div', { 'data-bd-note': '' }, '先看实际图片，再判断清晰度、图意和适用场景。视觉模型不可用时保留原因，不把图片当成审核通过。'),
             h('label', { 'data-bd-field': '' }, h('span', { 'data-bd-label': '' }, '视觉审核模型'),
               h('input', { 'data-bd-input': '', 'aria-label': '视觉审核模型', value: field('stickerVisionModelId'), placeholder: 'provider/model；留空跟随后台模型', onChange: e => setDraft(old => ({ ...old, stickerVisionModelId: e.target.value })) })),
@@ -2954,10 +3479,10 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
             input('收集概率', 'stickerCollectProbability', 100, '%'), input('收集冷却（秒）', 'stickerCollectCooldown', 86400, '秒'), input('收集容量', 'stickerCapacity', 150, '张', 1),
             h('button', { 'data-bd-btn': '', disabled, onClick: () => save('collect') }, '保存收集参数')),
           h('section', { 'data-bd-sec': '' }, h('div', { 'data-bd-h': '' }, h('b', {}, '评论配图')),
-            ToggleRow({ label: '新评论自动配图', on: Boolean(cfg.stickerAutoSend), disabled, note: '评论权限已开启时，从可用图库选择配图。仅适用于支持图片的新评论。', onChange: (v) => patch({ stickerAutoSend: v }, '自动配图') }),
+            ToggleRow({ label: '新评论自动配图', on: Boolean(cfg.stickerAutoSend) && canPublish(st), disabled: disabled || !canPublish(st), note: '评论权限已开启时，从可用图库选择配图。仅适用于支持图片的新评论。', onChange: (v) => patch({ stickerAutoSend: v }, '自动配图') }),
             input('配图概率', 'stickerSendProbability', 100, '%'), input('配图冷却（秒）', 'stickerSendCooldown', 86400, '秒'),
             h('p', { 'data-bd-note': '' }, '0% 表示不自动配图，100% 表示每次符合条件时尝试配图。指定表情优先，评论和私信权限独立控制。动图（gif）不参与自动配图，显式选 gif 也会被拦 —— 账号没有评论动图权限（49044）。'),
-            h('button', { 'data-bd-btn': '', disabled, onClick: () => save('send') }, '保存配图参数'))),
+            h('button', { 'data-bd-btn': '', disabled: disabled || !canPublish(st), onClick: () => save('send') }, '保存配图参数'))),
         h(PetAutonomyStatus, { kind: 'stickers', st, patch }),
         h('section', { 'data-bd-sec': '', 'data-bd-sticker-upload-card': '' },
           h('div', { 'data-bd-h': '' }, h('b', {}, '上传本地表情')),
@@ -3014,7 +3539,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
 
     function PetSettingsModal({ onClose, toast, ctx, status, initialTab = 'run', initialRunMode = 'session' }) {
       const [tab, setTab] = React.useState(initialTab)
-      const activeGroup = ({ stickers: 'learning', ledger: 'logs', review: 'logs', other: 'basic' })[tab] || tab
+      const activeGroup = ({ stickers: 'learning', reading: 'learning', ledger: 'logs', review: 'logs', other: 'basic' })[tab] || tab
       React.useEffect(() => {
         const body = modalRef.current?.querySelector('[data-bd-pet-body]')
         if (body) body.scrollTop = 0
@@ -3024,6 +3549,16 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const [runDrafts, setRunDrafts] = React.useState({})
       const runLock = React.useRef(false)
       const modalRef = React.useRef(null)
+      const [reviewFocus, setReviewFocus] = React.useState(false)
+      const openReview = () => { setReviewFocus(true); setTab('speech') }
+      React.useEffect(() => {
+        if (tab === 'speech' && reviewFocus) {
+          const card = modalRef.current?.querySelector('[data-bd-send-review]')
+          card?.querySelector('[aria-pressed="true"]')?.focus?.()
+          card?.scrollIntoView?.({ block: 'start' })
+        }
+        if (tab !== 'speech') setReviewFocus(false)
+      }, [tab, reviewFocus])
       /* ⭐ 2026-10-27：桌宠根（PetRoot）本来就在 5 秒轮一次 /status ⇒ 弹窗直接吃同一份，
        *    弹窗开着时的 /status 请求从两条并成一条。单独渲染（devtools 预检）没有 status prop
        *    ⇒ 自己轮询，行为跟以前完全一样（useStatus 内部 paused 挡住的是轮询，不是渲染）。 */
@@ -3050,10 +3585,6 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const [scheduleAllDay, setScheduleAllDay] = React.useState(null)
       const [scheduleStart, setScheduleStart] = React.useState(null)
       const [scheduleEnd, setScheduleEnd] = React.useState(null)
-      const [learnReviewModelId, setLearnReviewModelId] = React.useState(null)
-      const [learnReviewBatchSize, setLearnReviewBatchSize] = React.useState(null)
-      const [learnReviewMinutes, setLearnReviewMinutes] = React.useState(null)
-      const [learnReviewTokenBudget, setLearnReviewTokenBudget] = React.useState(null)
       const [login, setLogin] = React.useState(null)
       const [loginState, setLoginState] = React.useState('')
       const [loginTone, setLoginTone] = React.useState('')
@@ -3265,10 +3796,6 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
          if (scheduleAllDay === null) setScheduleAllDay(Boolean(cfg.scheduleAllDay))
          if (scheduleStart === null) setScheduleStart(String(cfg.scheduleStart || '18:00'))
          if (scheduleEnd === null) setScheduleEnd(String(cfg.scheduleEnd || '09:00'))
-         if (learnReviewModelId === null) setLearnReviewModelId(String(cfg.learnReviewModelId || ''))
-         if (learnReviewBatchSize === null) setLearnReviewBatchSize(String(cfg.learnReviewBatchSize ?? 20))
-         if (learnReviewMinutes === null) setLearnReviewMinutes(String(cfg.learnReviewMinutes ?? 10))
-         if (learnReviewTokenBudget === null) setLearnReviewTokenBudget(String(cfg.learnReviewTokenBudget ?? 12000))
       }, [cfg])
 
       const say = (text, tone) => { setMsg(text); setMsgTone(tone || '') }
@@ -3296,7 +3823,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
             }
           }
           return true
-        } catch (e) { say(String(e?.message ?? e), 'warn'); return false }
+        } catch (e) { say(requestError(e, true), 'warn'); return false }
         finally { setBusy('') }
       }
       /* 🔐 P2-15：patch 的单飞包装（见 useLatestPatch 注释）。时间/下拉这类没有 disabled
@@ -3469,11 +3996,11 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         ['learning', '记忆与素材', '学习记忆 / 表情收藏'], ['video', '视频工作室', '制作 / 成片'],
         ['logs', '记录与用量', '日志 / 用量 / 回顾'], ['basic', '偏好与设置', '桌宠 / 账号 / 环境']]
       const subTabs = {
-        learning: [['learning', '学习与记忆'], ['stickers', '表情收藏']],
+        learning: [['learning', '学习与记忆'], ['stickers', '表情收藏'], ...(st?.health ? [['reading', '本地共读']] : [])],
         logs: [['logs', '运行日志'], ['ledger', 'token 账本'], ['review', '数据回顾']],
         basic: [['basic', '偏好与桌宠'], ['other', '账号与环境']],
       }
-      const modalShell = (body) => h('div', { 'data-bd-pet-mask': '', onPointerDown: (e) => { if (e.target === e.currentTarget) onClose() } },
+      const modalShell = (body) => h('div', { 'data-bd-pet-mask': '', 'data-reduced-motion': cfg?.petReducedMotion ? '' : undefined, onPointerDown: (e) => { if (e.target === e.currentTarget) onClose() } },
         h('div', { 'data-bd-pet-modal': '', role: 'dialog', 'aria-modal': true, 'aria-label': '鲸鱼摸鱼设置', ref: modalRef,
           onKeyDown: (e) => {
             if (e.key === 'Escape') { e.stopPropagation(); onClose() }
@@ -3484,7 +4011,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
               else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first?.focus() }
             }
           } },
-          h('header', { 'data-bd-settings-head': '' }, h(SettingsAvatar),
+          h('header', { 'data-bd-settings-head': '' }, h(Coastline), h(SettingsAvatar),
             h('div', { 'data-bd-settings-title': '' }, h('b', {}, 'DeepMoYu'), h('p', {}, '鲸鱼摸鱼工作台')),
             h('button', { 'data-bd-pet-close': '', onClick: onClose, title: '关闭（ESC）', 'aria-label': '关闭设置' }, '×')),
           h('div', { 'data-bd-settings-layout': '' },
@@ -3499,7 +4026,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
               i === 0 || i === 2 || i === 4 ? h('div', { key: 'group-' + key, 'data-bd-nav-group': '', role: 'presentation' }, i === 0 ? '运行与互动' : i === 2 ? '内容管理' : '记录与配置') : null,
               h('button', { key, id: 'bd-tab-' + key, 'data-bd-pet-tab': '', role: 'tab', 'aria-selected': activeGroup === key, 'aria-controls': 'bd-settings-content', tabIndex: activeGroup === key ? 0 : -1,
                 'data-on': activeGroup === key ? '' : undefined, onClick: () => setTab(key) }, label, h('small', {}, note)),
-            ]), h('div', { 'data-bd-nav-foot': '' }, 'DEEP MOYU', h('br'), 'LOCAL WORKSPACE')),
+            ]), h('div', { 'data-bd-nav-foot': '', 'aria-hidden': true }, h('svg', { viewBox: '0 0 86 24', fill: 'none', stroke: 'currentColor', strokeLinecap: 'round' }, h('path', { d: 'M1 16q9-6 21 0t21 0t21 0t21 0M14 21q5-2 14 0t15-1t17 0t13 0M32 7l4 2 4-3M44 3l4 1 3-3' })), 'DeepMoYu')),
             h('main', { 'data-bd-settings-main': '' },
               msg ? h('div', { style: { margin: '14px 26px 0' }, role: msgTone === 'warn' ? 'alert' : 'status' },
                 h('div', { 'data-bd-msg': '', 'data-warn': msgTone === 'warn' ? '' : undefined, 'data-good': msgTone === 'good' ? '' : undefined }, msg)) : null,
@@ -3771,6 +4298,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       }
       const startRun = async (mode, { curiosityId = '' } = {}) => {
         if (runLock.current) return false
+        if (!canReadPlatform(st) || criticalDisk(st) || fails >= 3) { say('当前无法启动平台浏览。请先检查运行概况。', 'warn'); return false }
         if (mode === 'session' && st.toolScope?.checked && !st.toolScope.supported) { say('当前 DSH 不支持会话工具隔离，无法启动会话运行。', 'warn'); return false }
         let options
         try { options = readRun(mode) } catch (e) { say(String(e?.message ?? e), 'warn'); return false }
@@ -3941,7 +4469,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const scheduleCard = () => h('section', { 'data-bd-sec': '', 'data-bd-span': '2' },
         heading('pulse', '定时自动运行'),
         ToggleRow({
-          label: '每天按时间自动跑一轮', on: sw('scheduleEnabled'), disabled: Boolean(busy),
+          label: '每天按时间自动跑一轮', on: sw('scheduleEnabled'), disabled: Boolean(busy) || !canReadPlatform(st) || criticalDisk(st),
           note: '开启后每天只启动一次后台任务；窗口内重复刷新不会叠加运行。',
           onChange: (v) => patch({ scheduleEnabled: v }, '定时自动运行'),
         }),
@@ -4126,8 +4654,11 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         const publicAllowed = cfgNow.dmMode !== 'only'
         const sent = [cfgNow.autoComment && publicAllowed, cfgNow.replyToComments && publicAllowed, cfgNow.autoReplyDm, cfgNow.autoMoment,
           cfgNow.dmMode !== 'off' && Number(cfgNow.dmUid) > 0].filter(Boolean).length
-        const trustLabel = cfgNow.sendReview ? '发送前预览' : sent === 0 ? '只观察' : '按通道授权'
-        const next = !st?.venvReady
+        const trustLabel = !canPublish(st) ? '对外发送关闭' : cfgNow.sendReview ? '发送前预览' : sent === 0 ? '只观察' : '按通道授权'
+        const next = Number(st?.sendReview?.unknown) > 0
+          ? { label: '核对待确认的发送', note: '请先在官方客户端核对结果，避免重复发送。', tab: 'unknown' }
+          : !canReadPlatform(st) ? { label: '当前使用本地共读', note: '平台读取未开放，可在运行页查看本地材料。', tab: 'run' }
+          : !st?.venvReady
           ? { label: '主依赖未安装', note: '视频读取依赖 Python 环境与 B站工具链。', tab: 'other' }
           : !st?.loggedIn
             ? { label: 'B站未登录', note: '登录凭证仅保存在本机。', tab: 'other' }
@@ -4176,11 +4707,12 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
               h('strong', {}, next.label), h('div', { 'data-bd-note': '' }, next.note),
               h('button', { 'data-bd-btn': '', 'data-primary': '', onClick: () => {
                 if (next.tab === 'basic') modalRef.current?.querySelector('[data-bd-basic-grid]')?.scrollIntoView?.({ block: 'start', behavior: cfgNow.petReducedMotion ? 'auto' : 'smooth' })
+                else if (next.tab === 'unknown') openReview()
                 else setTab(next.tab)
               } }, '查看详情')),
             h('section', { 'data-bd-today-card': '' },
               h('div', { 'data-bd-h': '' }, icon('key'), h('b', {}, '发送安全档位')),
-              h('div', { 'data-bd-today-trust': '' }, h('strong', {}, trustLabel), h('span', {}, sent ? `已授权 ${sent} 个投递通道` : '自动投递开关保持关闭')),
+              h('div', { 'data-bd-today-trust': '' }, h('strong', {}, trustLabel), h('span', {}, !canPublish(st) ? '原有偏好不能授予平台权限' : sent ? `已授权 ${sent} 个投递通道` : '自动投递开关保持关闭')),
               st?.sendReview ? h('div', { 'data-bd-note': '' }, st.sendReview.ok === false ? '预览队列暂时读不到，请到互动与投递页重试。' : `${Number(st.sendReview.pending) || 0} 条待审 · ${Number(st.sendReview.unknown) || 0} 条结果待核对`) : null,
               h('div', { 'data-bd-note': '' }, '节奏、判重、冷却和额度闸始终生效。需要改变权限时，去互动与投递页逐项确认。'),
               h('button', { 'data-bd-btn': '', 'data-sm': '', onClick: () => setTab('speech') }, '检查投递权限')),
@@ -4208,7 +4740,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           { done: Boolean(st && st.loggedIn), label: '扫码登录 B站', view: 'other' },
           { done: Boolean(Number(st && st.ranToday) || (st && st.lastRunAt)), label: '首次运行', view: 'run' },
         ]
-        const todo = steps.filter((s) => !s.done)
+        const todo = canReadPlatform(st) ? steps.filter((s) => !s.done) : []
         return h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'basic' },
           pageHead('偏好与桌宠', '角色偏好、桌宠显示与报告设置。'),
           todo.length ? h('section', { 'data-bd-sec': '', 'data-bd-onboard': '' },
@@ -4241,11 +4773,17 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
               } }, '保存全局人格')))
       }
       const speechPage = () => h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'speech' },
-        pageHead('互动与投递', '管理全局人格、公开发言、私信投递、自动回复和发送限制。'),
+        pageHead('互动与投递', '各项独立开启。首次使用建议先打开「发送前审核」，并按平台要求标明 AI 身份与生成内容。'),
         personaCard(),
-        h(PetSendReviewPanel, { st, patch, busy, say }),
-        h('div', { 'data-bd-pet-grid': '' },
-          h('section', { 'data-bd-sec': '' }, heading('spark', '公开发言'), ToggleRow({
+        !canPublish(st) ? h('div', { 'data-bd-msg': '', role: 'status' }, '平台发送已关闭。下方旧开关仅供查看，不能授予发布许可。请明示 AI 账号身份，并在官方发布流程按要求声明生成内容。') : null,
+        h(PetSendReviewPanel, { st, patch, busy, say, focusUnknown: reviewFocus }),
+        !canPublish(st) ? h('details', { 'data-bd-archive': '' },
+          h('summary', {}, '查看旧版投递偏好 · 仅供核对'),
+          h('section', { 'data-bd-sec': '' }, ...[['autoComment','自动评论'], ['replyToComments','回复评论'], ['autoMoment','动态'], ['autoReplyDm','私信回复'], ['stickerAutoSend','配图']].map(([key, name]) => h('div', { key, 'data-bd-kv': '' }, name + ' · 旧设置' + (cfg[key] === true ? '已开启' : '已关闭') + ' · 当前不生效'))))
+        : h('div', { 'data-bd-pet-grid': '' },
+          h('section', { 'data-bd-sec': '' }, heading('spark', '公开发言'),
+          cfg.dmMode === 'only' ? h('div', { 'data-bd-msg': '', 'data-warn': '' }, '当前为「仅私信」。要允许公开评论、回复或动态，请先更改并保存投递方式。') : null,
+          ToggleRow({
             label: '自动发布动态', on: sw('autoMoment'), disabled: Boolean(busy),
             note: '允许根据当前内容发布 B站动态。默认关闭，是否发布由角色自主判断。',
             onChange: (v) => patch({ autoMoment: v }, '自动发布动态'),
@@ -4273,17 +4811,20 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           }),
           sw('autoComment') ? h('div', { 'data-bd-sub': '' },
             h('div', { 'data-bd-note': '' }, '无固定每日条数上限；是否评论由角色自主判断。同一个视频只评论一次，发送受节奏、冷却和判重限制。'),
-            dmMode === 'only' ? h('div', { 'data-bd-msg': '', 'data-warn': '' },
+            cfg.dmMode === 'only' ? h('div', { 'data-bd-msg': '', 'data-warn': '' },
               '当前选择「仅私信」，公开评论已停用；自动评论开关保持开启但不执行。') : null) : null,
           ToggleRow({
             label: '自动回复评论', on: sw('replyToComments'), disabled: Boolean(busy),
-            note: '把收到的视频评论和动态评论纳入待办，逐条接话；缺少上下文或发送受限时保留原因。',
+            note: '仅处理有明确交流意愿的近期消息，缺少上下文或发送受限时保留原因。',
             onChange: (v) => patch({ replyToComments: v }, '自动回复评论'),
           }),
           sw('replyToComments') ? h('div', { 'data-bd-sub': '' },
             h('div', { 'data-bd-note': '' }, '无固定条数上限；符合授权的评论逐条回复。同一条评论只回复一次，避免对同一对象连续重复回复。')) : null,
             h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: () => patch({ momentStyle: momentStyle || '随心情', momentPerDay: clampField('momentPerDay', momentPerDay, 0, 50) }, '动态设置') }, '保存动态设置')),
-          h('section', { 'data-bd-sec': '' }, heading('key', '私信与投递'), ToggleRow({
+          h('section', { 'data-bd-sec': '' }, heading('key', '私信与投递'),
+          dmMode !== null && (dmMode !== cfg.dmMode || String(dmUid || '').trim() !== String(cfg.dmUid || ''))
+            ? h('div', { 'data-bd-msg': '', role: 'status' }, '投递方式或收件人尚未保存，当前仍按已保存的设置执行。') : null,
+          ToggleRow({
             label: '私信投递', on: dmMode !== 'off' && dmMode !== null, disabled: Boolean(busy),
             note: '将精选结果发送到指定 UID，可选择仅私信或同时投递。',
             onChange: (v) => setDmMode(v ? 'both' : 'off'),
@@ -4304,6 +4845,8 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
               h('option', { value: 'off' }, '仅评论区'),
               h('option', { value: 'only' }, '仅私信'),
               h('option', { value: 'both' }, '评论区与私信')))) : null,
+          h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: () => patch({ dmMode: dmMode || 'off', dmUid: String(dmUid || '').trim() }, '私信投递设置') }, '保存投递设置'),
+          cfg.dmMode !== 'off' && !Number(cfg.dmUid) ? h('div', { 'data-bd-note': '', role: 'status' }, '请补全有效的收件人 UID，保存后才能投递。') : null,
           /* 自动回复私信：跟「私信投递」是两件事（那是往外发成果，这是回别人发来的） */
           ToggleRow({
             label: '自动回复私信', on: sw('autoReplyDm'), disabled: Boolean(busy),
@@ -4316,28 +4859,36 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
             h('div', { 'data-bd-row': '' },
               h('div', { 'data-bd-grow': '' },
                 h('div', { 'data-bd-label': '' }, '仅回复已关注的用户'),
-                h('div', { 'data-bd-note': '' }, '开启后，仅回复账号已关注的用户；关闭后陌生人的新私信也会正常回复。')),
+                h('div', { 'data-bd-note': '' }, '开启后仅回复账号已关注的用户。关闭后，陌生人的新来信也可以进入待办。')),
               h(Switch, {
                 on: Boolean(sw('dmReplyFollowedOnly')), label: '仅回复已关注的用户', disabled: Boolean(busy),
                 onChange: (v) => patch({ dmReplyFollowedOnly: v }, '仅回复已关注的用户'),
               }))) : null,
-            h('button', { 'data-bd-btn': '', disabled: Boolean(busy), onClick: () => patch({ dmMode: dmMode || 'off', dmUid: String(dmUid || '').trim() }, '私信投递设置') }, '保存投递设置')),
+          (sw('autoReplyDm') || sw('replyToComments')) && (st?.health?.paused || cfg.inboxAutoReply === false) ? h('div', { 'data-bd-note': '', role: 'status' },
+            st?.health?.paused ? '独立收件已暂停，可在「运行方式」恢复独立任务。' : '独立收件已关闭，可在「运行方式」开启自动处理收件待办。') : null),
           basicCards[3](), h('section', { 'data-bd-sec': '' }, heading('pulse', '发送状态'), (() => {
             const pc = st && st.pace
             if (!pc || pc.ok === false) return h('div', { 'data-bd-note': '' }, '发送节奏读取失败。可重启 DSH 后重新加载。')
             const cd = pc.cooldown
             const qt = pc.quota
             const ks = pc.explanation?.kinds || pc.kinds || {}
-            const ready = Object.entries(ks).filter(([, v]) => Number(v.waitSec) <= 0).map(([, v]) => v.label)
+            const visible = cfg.dmMode !== 'only'
+            const permission = { comment: visible && sw('autoComment'), reply: visible && sw('replyToComments'),
+              opusReply: visible && sw('replyToComments'), moment: visible && sw('autoMoment') && Number(cfg.momentPerDay) > 0,
+              dm: sw('autoReplyDm') || (['both','only'].includes(cfg.dmMode) && Number(cfg.dmUid) > 0) }
+            const channelName = (k, v) => k === 'dm' && !sw('autoReplyDm') && permission.dm ? '成果私信' : v.label || k
+            const allowed = Object.entries(ks).filter(([k]) => permission[k])
+            const ready = allowed.filter(([, v]) => !cd && Number(v.waitSec) <= 0).map(([k, v]) => channelName(k, v))
             /* 当前可发送时间只取后端账本；草稿预览不能把已钉下的等待重算。 */
-            const waits = Object.values(ks).map((v) => Number(v.waitSec) || 0).filter((sec) => sec > 0)
+            const waits = allowed.map(([, v]) => Number(v.waitSec) || 0).filter((sec) => sec > 0)
             const firstWait = waits.length ? Math.min(...waits) : 0
             const summary = cd
               ? `风控冷却中，预计 ${Math.ceil((Number(cd.waitSec) || 0) / 60)} 分钟后可重新评估发送。`
+              : !Object.values(permission).some(Boolean) ? '尚未开启发送通道。'
               : qt && Object.keys(qt).length
                 ? '视频评论额度暂满，其他通道按各自限制独立判断。'
-                : ready.length > 0 && ready.length === Object.keys(ks).length
-                  ? '当前各通道均满足时间与额度条件，实际发送仍需相应权限。'
+                : ready.length > 0 && ready.length === allowed.length
+                  ? '已开启的通道均满足节奏条件，发送时还会检查账号与内容。'
                   : ready.length
                     ? '部分通道满足发送条件，其余通道的等待时间见下方。'
                     : firstWait > 0
@@ -4358,7 +4909,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
               const wait = Number(v.waitSec) || 0
               const reason = { cooldown: '风控冷却', quota: '视频评论额度限制', burst: '连续发送限制', hour: '滚动小时上限', gap: '已保存的发送间隔' }[v.blockedBy]
               return h('div', { 'data-bd-kv': '', 'data-bd-pace-current': k, key: k },
-                `${v.label || k}：${wait > 0 ? '需等待 ' + (wait >= 90 ? Math.ceil(wait / 60) + ' 分钟' : wait + ' 秒') : '当前可发送'}`
+                `${channelName(k, v)}：${wait > 0 ? '需等待 ' + (wait >= 90 ? Math.ceil(wait / 60) + ' 分钟' : wait + ' 秒') : !permission[k] ? '权限未开启' : cfg.sendReview ? '需逐条审核' : '节奏允许'}`
                 + (wait > 0 && reason ? `（${reason}）` : '')
                 + ` · 滚动小时已用 ${v.usedThisHour || 0}/${v.hourCap} 条`)
             })
@@ -4371,7 +4922,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
                 + '冷却期间暂停发送，不进行试探性重试。') : null,
               qRow,
               h('div', { 'data-bd-msg': '', 'data-good': '' },
-                `可发送通道：${ready.join('、') || '暂无可发送通道'}`),
+                `已授权且节奏允许：${ready.join('、') || '暂无'}`),
               ...rows,
               h('div', { 'data-bd-note': '' },
                 `连续发送限制：每 ${burst.windowMin || 10} 分钟，各通道合计最多 ${burst.max || 10} 次（已使用 ${burst.used || 0} 次）。`
@@ -4458,24 +5009,34 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const runView = () => h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'run' },
         pageHead('运行方式', '会话运行、后台运行与定时计划。'),
         st.toolScope?.checked && !st.toolScope.supported ? h('div', { 'data-bd-msg': '', 'data-warn': '', role: 'alert' }, '当前 DSH 不支持会话工具隔离。会话运行不可用，后台运行和本地管理仍可使用。') : null,
-        h('div', { 'data-bd-run-launches': '' }, ...['session', 'background'].map(mode => {
+        canReadPlatform(st) ? h('div', { 'data-bd-run-launches': '' }, ...['session', 'background'].map(mode => {
           const isSession = mode === 'session', options = runSettings(mode)
           const state = runState(mode)
           const active = isSession ? Boolean(st.feiyu?.active || state.waiting) : Boolean(st.bgBusy || st.backgroundRun?.continuationPending)
           const title = isSession ? '新开会话刷' : '后台刷'
           return h('section', { key: mode, 'data-bd-run-launch': mode },
-            h('div', { 'data-bd-row': '' }, icon(isSession ? 'play' : 'moon'), h('h2', { 'data-bd-grow': '' }, title), h('span', { 'data-bd-badge': '', 'data-live': active ? '' : undefined }, state.label)),
-            h('p', {}, isSession ? '在独立会话中运行，保留对话与执行进度。' : '在后台执行，支持连续时段与每日定时计划。'),
+            h('div', { 'data-bd-launch-intro': '' },
+              h('div', {}, h('div', { 'data-bd-row': '' }, h('h2', {}, title),
+                h('span', { 'data-bd-badge': '', 'data-live': active ? '' : undefined, 'data-warn': state.warning ? '' : undefined }, state.label)),
+                h('p', {}, isSession ? '在独立会话中运行，保留对话与执行进度。' : '在后台执行，支持连续时段与每日定时计划。')),
+              h(LaunchIllustration, { night: !isSession })),
             state.warning || state.waiting || !isSession && Number(st.bgWindow?.holdUntil) > Date.now() ? h('div', { 'data-bd-note': '' }, state.note) : null,
             h('div', { 'data-bd-launch-meta': '' }, h('span', { title: options.model || '' }, options.model || (isSession ? '当前会话模型' : '宿主默认模型')), h('span', {}, Number(options.tokenBudget) > 0 ? Number(options.tokenBudget).toLocaleString() + ' token' : '不设单次 token 上限')),
-            h('button', { 'data-bd-btn': '', 'data-primary': '', 'data-bd-launch-action': mode, disabled: Boolean(busy) || active || (isSession && st.toolScope?.checked && !st.toolScope.supported),
-              onClick: () => startRun(mode) }, busy === 'start-' + mode ? '正在启动…' : isSession ? '新开会话刷' : '开始后台刷'))
-        })),
-        h(PetInboxPanel, { st, patch }),
-        h(PetCuriosityJournal, { st, busy, onExplore: curiosityId => { setRunMode('session'); return startRun('session', { curiosityId }) } }),
+            h('button', { 'data-bd-btn': '', 'data-primary': '', 'data-bd-launch-action': mode, disabled: !canReadPlatform(st) || criticalDisk(st) || fails >= 3 || Boolean(busy) || active || (isSession && st.toolScope?.checked && !st.toolScope.supported),
+              onClick: () => startRun(mode) }, icon(isSession ? 'play' : 'moon'), busy === 'start-' + mode ? '正在启动…' : isSession ? '新开会话刷' : '开始后台刷'))
+        })) : null,
+        h('div', { 'data-bd-run-shelf': '' },
+          st.health ? h(HealthDesk, { st, setSt, fails, openReview, onTab: setTab, patch }) : h(PetInboxPanel, { st, patch }),
+          h(PetCuriosityJournal, { st, busy, onExplore: curiosityId => { setRunMode('session'); return startRun('session', { curiosityId }) } })),
+        !canReadPlatform(st) ? h('button', { 'data-bd-btn': '', onClick: () => setTab('reading') }, '打开本地共读') : null,
+        h(canReadPlatform(st) ? 'div' : 'details', canReadPlatform(st) ? { style: { display: 'contents' } } : { 'data-bd-local-tools': '' },
+        canReadPlatform(st) ? null : h('summary', {}, '会话模型与旧版运行参数 · 无平台连接，旧计划不会启动'),
         h('div', { 'data-bd-segments': '', role: 'group', 'aria-label': '运行方式' }, ...[['session','会话参数'], ['background','后台与定时']].map(([mode, label]) => h('button', { key: mode, 'aria-pressed': runMode === mode, onClick: () => setRunMode(mode) }, label))),
-        runPage(runMode), runMode === 'background' ? scheduleCard() : null,
-        h('details', { 'data-bd-run-details': '', open: Boolean(st.recovery?.needsAction) }, h('summary', {}, '运行计划与恢复'), runPlan(), weeklyRecoveryCard({ showReview: false })))
+        runPage(runMode), canReadPlatform(st) && runMode === 'background' ? scheduleCard() : null,
+        canReadPlatform(st) ? h('details', { 'data-bd-run-details': '', open: Boolean(st.recovery?.needsAction) }, h('summary', {}, '运行计划与恢复'), runPlan(), weeklyRecoveryCard({ showReview: false })) : null))
+      const readingPage = () => h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'reading' },
+        h(LocalReader, { readOnly: criticalDisk(st), model: st.readingModel, offline: fails >= 3 }),
+        h(TrialFeedback, { version: st.version }))
       const logsPage = () => h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'logs' },
         pageHead('运行日志', '近期活动、工具调用与运行事件。'),
         h(PetDailyJournal, { st, patch, copyText }),
@@ -4514,7 +5075,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
         },
       })
       return modalShell(tab === 'review' ? h('div', { 'data-bd-page-content': '', 'data-bd-settings-page': 'review' }, pageHead('数据回顾', '近期精选、用量与主题记录。'), todayPage(), weeklyRecoveryCard({ showRecovery: false })) : tab === 'basic' ? basicPage() : tab === 'run' ? runView() : tab === 'speech' ? speechPage() : tab === 'logs' ? logsPage()
-        : tab === 'stickers' ? h(PetStickersPanel, { st, patch, busy, say }) : tab === 'video' ? videoPage() : tab === 'ledger' ? ledgerPage() : otherPage())
+        : tab === 'reading' ? readingPage() : tab === 'stickers' ? h(PetStickersPanel, { st, patch, busy, say }) : tab === 'video' ? videoPage() : tab === 'ledger' ? ledgerPage() : otherPage())
 
     }
 
@@ -4547,10 +5108,10 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const cfg = st?.config || {}, fy = st?.feiyu || {}, bg = st?.backgroundRun || {}
       const value = (n, suffix = '') => n === null || n === undefined || n === '' ? '—' : String(n) + suffix
       const row = (label, text) => h('div', { 'data-bd-preview-row': '', key: label }, h('span', {}, label), h('b', {}, text))
-      const enabled = (v) => v ? '已开' : '已关'
+      const enabled = (v) => !canPublish(st) ? '未开放' : v ? '已开' : '已关'
       const activity = (Array.isArray(st?.activity) ? st.activity : []).slice(-3)
-      const title = { session: '新开会话刷', background: '后台刷', logs: '运行记录', status: '运行状态', settings: '工作台', hide: '隐藏桌宠' }[kind]
-      const body = kind === 'session' ? [
+      const title = { session: canReadPlatform(st) ? '新开会话刷' : '本地共读', background: '后台刷', logs: '运行记录', status: '运行状态', settings: '工作台', hide: '隐藏桌宠' }[kind]
+      const body = kind === 'session' && !canReadPlatform(st) ? [h('p', { key: 'local' }, '阅读原创样例或粘贴自己的材料。摘录和留题在浏览器中完成。')] : kind === 'session' ? [
         row('模型', cfg.sessionModelId || cfg.modelId || '沿用当前会话模型'), row('本趟预算', petFmtWan(cfg.sessionTokenBudget ?? cfg.tokenBudget)), row('最多轮数', value(cfg.sessionMaxRounds ?? cfg.maxRounds, ' 轮')),
         h('p', { key: 'note' }, '继承来源工作区与权限，采用已保存的会话参数。'),
       ] : kind === 'background' ? [
@@ -4719,6 +5280,7 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
        * 失败逐级 toast（error 与 hint 都要说出来）；期间按钮 disabled + 转圈，绝不双发。 */
       const runNewSession = async () => {
         if (sessLock.current) return
+        if (!canReadPlatform(st) || criticalDisk(st) || fails >= 3) { setSettingsTab(!canReadPlatform(st) ? 'reading' : 'run'); setSettingsRunMode('session'); setPanel('settings'); return }
         if (st?.toolScope?.checked && !st.toolScope.supported) { toast('当前 DSH 不支持会话工具隔离，无法启动会话运行。', 'warn'); return }
         sessLock.current = true
         setSessBusy(true)
@@ -4871,13 +5433,15 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const fy = (st && st.feiyu) || {}
       const cfg = (st && st.config) || {}
       /* 状态灯优先级：没登录/读不到状态（淡红）> 在刷（青绿呼吸）> 后台轮（琥珀呼吸）> 需要你 > 空闲（淡蓝灰） */
-      const aura = (!st || fails >= 3 || st.loggedIn === false) ? 'err'
+      const notice = st?.health ? healthNotice(st, fails) : null
+      const aura = (!st || fails >= 3 || notice?.[2] === 'stop' || canReadPlatform(st) && st.loggedIn === false) ? 'err'
+        : notice?.[2] === 'warn' ? 'attention'
         : fy.active ? 'run'
           : st.bgBusy ? 'bg'
             : attention.length ? 'attention'
               : 'idle'
       const moodLabel = { curious: '好奇', content: '满足', glum: '有点蔫', neutral: '平静' }[mood] || '平静'
-      const auraTitle = {
+      const auraTitle = notice?.[0] || {
         idle: '鲸鱼摸鱼 · 空闲',
         run: '鲸鱼摸鱼 · 会话运行中',
         bg: '鲸鱼摸鱼 · 后台运行中',
@@ -4891,8 +5455,8 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
       const vh = window.innerHeight || 800
       const spaceAbove = pos.y - 10
       const spaceBelow = vh - pos.y - PET_H - 10
-      const alignRight = pos.x > vw - 330
-      const flip = spaceAbove < 330 && spaceBelow > spaceAbove
+      const alignRight = pos.x + PET_W / 2 > vw / 2
+      const flip = spaceAbove < 500 && spaceBelow > spaceAbove
       const bgBusy = Boolean(st && st.bgBusy)
 
       const bgRun = st?.backgroundRun
@@ -4913,35 +5477,34 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
             h(PetIcon, { name: icon }),
             h('span', {}, h('div', {}, label), note ? h('i', {}, note) : null),
             spinning ? h('i', { 'data-bd-pet-spin': '' }) : null)
-        return h('div', { 'data-bd-pet-card': '', 'data-bd-menu': '', style: { maxHeight: Math.max(80, (flip ? spaceBelow : spaceAbove) - 8) + 'px', maxWidth: Math.max(160, vw - 20) + 'px' } },
+        return h('div', { 'data-bd-pet-card': '', 'data-bd-menu': '' },
           h('div', { 'data-bd-pet-cardhead': '' }, h('b', {}, 'DeepMoYu'), h('span', {}, '鲸鱼摸鱼')),
           /* 副标题：将用的模型/预算 —— 取设置里的 modelId/tokenBudget（/status 的 config 镜像） */
-          item('session', 'play', '新开会话刷',
-            sessBusy ? '正在开会话…' : `${modelTxt} · 预算 ${petFmtWan(cfg.sessionTokenBudget ?? cfg.tokenBudget)}`,
+          item('session', 'play', !canReadPlatform(st) ? '本地共读' : '新开会话刷',
+            !canReadPlatform(st) ? '摘一句 · 留题 · 回看' : sessBusy ? '正在开会话…' : `${modelTxt} · 预算 ${petFmtWan(cfg.sessionTokenBudget ?? cfg.tokenBudget)}`,
             () => { setPanel(null); runNewSession() }, sessBusy, sessBusy),
           item('background', 'moon', '后台刷', '运行时长与定时参数', () => { setSettingsTab('run'); setSettingsRunMode('background'); setPanel('settings') }),
           item('logs', 'list', '运行记录', '', () => { setSettingsTab('logs'); setPanel('settings') }),
-          item('status', 'pulse', '运行状态', '', () => setPanel('status')),
+          item('status', 'pulse', '运行状态', notice?.[0] || '', () => setPanel('status')),
           item('settings', 'gear', '工作台', '', () => { setSettingsTab('run'); setSettingsRunMode('session'); setPanel('settings') }),
           h('hr', { 'data-bd-pet-sep': '' }),
           item('hide', 'hide', '隐藏桌宠', '', hidePet),
            h('footer', { 'data-bd-menu-token': '' },
              attention.length ? h('div', { 'data-bd-menu-attention': '' }, '⚠ ' + attention[0]) : null,
              h('div', {}, h('span', {}, '本轮 token'), h('b', {}, tokenValue)), h('small', {}, tokenNote)),
-          /* 📖 使用指南（2026-11-07，2026-11-14 使用者反馈"太模糊"后重写）：
-             收在菜单最末尾，展开才占地方。每条都写**具体动作 → 具体结果**，
-             字号对比度也调大了（11px #a8c2d4 → 12px #c9dcea，标题 13px 近白）。 */
-          h('details', { 'data-bd-menu-guide': '' },
+          /* Keep one scrollbar. A short window may already be at the end of the menu when the guide opens. */
+          h('details', { 'data-bd-menu-guide': '', onToggle: e => {
+            const menu = e.currentTarget.closest?.('[data-bd-menu]')
+            if (menu && e.currentTarget.open) menu.scrollTop = e.currentTarget.offsetTop
+          } },
             h('summary', {}, h(PetIcon, { name: 'spark' }), h('span', {}, '使用指南')),
             h('ul', {},
-              h('li', {}, h('b', {}, '怎么开刷'), ' —— ', h('b', {}, '双击鱼'), '直接新开会话刷；或在鲸鱼摸鱼模式的会话里说一句「', h('b', {}, '去刷B站'), '」。按住拖动挪位置，单击/右键开这个菜单。'),
-              h('li', {}, h('b', {}, '它会做什么'), ' —— 自己搜片、读字幕，看完尽量在评论区留一句（配表情包）；', h('b', {}, '有人私信/评论/回复就优先回'), '；距上一条动态满半小时发一条（自动贴视频链接）；收工写当天日报。'),
-              h('li', {}, h('b', {}, '怎么停'), ' —— 会话里说「停」或「够了」；后台刷去 工作台 → 运行方式 里停。'),
-              h('li', {}, h('b', {}, '挂机'), ' —— 菜单「后台刷」不用盯着会话；要每天定时自动刷，去 工作台 → 运行方式。'),
-              h('li', {}, h('b', {}, '看进度/花销'), ' —— 菜单「运行状态」看轮次和本轮 token；明细在 工作台 → 记录与用量 → token 账本。'),
-              h('li', {}, h('b', {}, 'B站没登录'), ' —— 工作台 → 账号与环境 里扫码。'),
-              h('li', {}, h('b', {}, '小灯含义'), ' —— 青绿在刷、琥珀后台跑或有待处理、淡红没登录/异常、蓝灰空闲；被藏起来后从右下角小圆点点回来。'),
-              h('li', {}, h('b', {}, '口味与预算'), ' —— 挑片偏好、评论配图、表情收藏、token 预算、节奏快慢，都在 工作台 里调。'))))
+              h('li', {}, h('b', {}, '怎么开始'), canReadPlatform(st) ? '双击鱼新开会话。要在后台刷，打开「后台刷」设置时长或定时。' : '双击鱼打开本地共读，选一句原文，写下问题或想法。'),
+              h('li', {}, h('b', {}, '怎么停'), '在会话里说「停」，或去工作台的「运行方式」暂停会话、停止后台任务。'),
+              h('li', {}, h('b', {}, '登录与投递'), canReadPlatform(st) ? '在「偏好与设置 → 账号与环境」登录。在「互动与投递」分别设置评论、回复和成果投递。' : '平台连接不可用时，可以查看本地记录和共读材料。'),
+              h('li', {}, h('b', {}, '收件与学习'), '在「运行方式 → 收件与独立任务」查看收件、暂停或恢复独立任务。学习设置在「记忆与素材」。'),
+              h('li', {}, h('b', {}, '进度与用量'), '点「运行状态」看本轮进度。在「记录与用量 → token 账本」查明细。'),
+              h('li', {}, h('b', {}, '桌宠操作'), '按住拖动，单击或右键打开菜单。隐藏后，点右下角的小圆点就能找回。'))))
       })() : null
 
       return h('div', { style: { position: 'absolute', left: '0', top: '0' } },
@@ -4950,7 +5513,8 @@ function PetOtherSettings({ view = 'environment', st, setSt, busy, setBusy, say,
           'data-dragging': dragging ? '' : undefined,
           'data-align': alignRight ? 'right' : undefined,
           'data-flip': flip ? '' : undefined,
-          style: { left: pos.x + 'px', top: pos.y + 'px' },
+          style: { left: pos.x + 'px', top: pos.y + 'px', '--bd-pet-x': pos.x + 'px',
+            '--bd-card-height': Math.max(40, (flip ? spaceBelow : spaceAbove) - 8) + 'px' },
           onPointerDown: onDown, onPointerMove: onMove,
           onPointerUp: onUp, onPointerCancel: onUp,
           onDoubleClick: onDbl, onContextMenu: onCtx,

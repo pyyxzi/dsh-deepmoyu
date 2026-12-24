@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire, syncBuiltinESMExports } from 'node:module'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { McpClient } from '../lib/mcp.mjs'
 import { createRelayClient } from '../lib/model-relay-adapter.mjs'
 import { backgroundMcpRequest } from '../lib/background-mcp.mjs'

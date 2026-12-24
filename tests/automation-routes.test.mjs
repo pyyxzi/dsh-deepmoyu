@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync
 import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { learnAdd } from '../lib/learn.mjs'
 import { reviewMcpRequest } from '../lib/learn-review-mcp.mjs'
 

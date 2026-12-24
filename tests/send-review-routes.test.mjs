@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { McpClient } from '../lib/mcp.mjs'
 import { stubMcpStart } from './helpers/mcp-start.mjs'
 import { dayKey } from '../lib/state.mjs'
@@ -314,4 +314,27 @@ test('stale or altered previews fail closed and corrupt state never turns into a
     await assert.rejects(() => f.execute('bili_reply', comment('BV1234567891')))
     assert.equal(readFileSync(join(f.home, 'state.json'), 'utf8'), '{corrupt'); assert.equal(f.calls.length, 0)
   } finally { f.close() }
+})
+
+test('opted-in new comments and private delivery each reach the guarded transport once after review', async () => {
+  for (const [name, args, channel, transport] of [
+    ['bili_comment', comment(), { autoComment: true }, 'bili_reply'],
+    ['bili_deliver', { text: '这次的精选是雨后倒影，留意镜头切换时的光线。' }, { dmMode: 'only', dmUid: '9876543210987654321' }, 'bili_send_message'],
+  ]) {
+    const f = await fixture({ autoComment: false, autoReplyDm: false, autoMoment: false, replyToComments: false, dmMode: 'off' })
+    try {
+      assert.equal((await f.execute(name, args)).code, 'SEND_PERMISSION_REVOKED')
+      assert.equal((await f.items()).length, 0)
+      assert.equal((await f.request('/config', channel)).status, 200)
+      assert.equal((await f.execute(name, args)).queued, true)
+      const [item] = await f.items()
+      assert.equal(f.calls.length, 0)
+      const first = await f.decide(item)
+      assert.equal(first.body.sent, true, JSON.stringify(first.body))
+      assert.equal((await f.decide(item)).status, 409)
+      const sent = f.calls.filter(call => call.name === transport)
+      assert.equal(sent.length, 1, JSON.stringify(f.calls))
+      if (name === 'bili_deliver') assert.equal(sent[0].args.receiver_uid, channel.dmUid)
+    } finally { f.close() }
+  }
 })

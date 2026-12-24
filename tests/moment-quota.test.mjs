@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { McpClient } from '../lib/mcp.mjs'
 import { DAY_COUNTER_FIELDS, dayKey, dayResetPatch, isNewDay, resetDayCounters } from '../lib/state.mjs'
 

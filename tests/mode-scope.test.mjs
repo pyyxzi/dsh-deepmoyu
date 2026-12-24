@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'nod
 import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { resolveSessionPreset, personaScope } from '../lib/mode.mjs'
 import { soulTemplate, soulSetSection } from '../lib/persona.mjs'
 import { learnAdd, learnDecide } from '../lib/learn.mjs'

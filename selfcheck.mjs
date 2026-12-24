@@ -57,6 +57,9 @@ try {
 } catch (e) {
   fail('host 半端 apply() 抛错了 —— 宿主里就是那句 `warning: 1 entry did not activate`', e)
 }
+for (const name of ['bili_search', 'bili_subtitle', 'bili_comment', 'bili_reply', 'bili_reply_opus', 'bili_deliver', 'bili_moment', 'bili_dm_reply', 'bili_learn']) {
+  if (!registered.includes(name)) fail('鲸鱼会话缺少工具 ' + name)
+}
 if (registered.length < 30) fail('host 没有向鲸鱼会话作用域注册完整工具集')
 const expectedToolCount = registered.length
 fishAgent.session.header.agentPreset = 'standard'

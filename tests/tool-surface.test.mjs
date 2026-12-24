@@ -21,7 +21,7 @@ test.after(() => {
   }
   rmSync(surfaceHome, { recursive: true, force: true })
 })
-const { apply } = await import('../index.js')
+const { apply } = await import('./helpers/simulated-host.mjs')
 
 const BV = 'BV1234567890', SEEN = 'BV1234567891', FRESH = 'BV1234567892'
 const UID = '1234567890123456789', RPID = '2345678901234567890', ROOT = '3456789012345678901', OPUS = '4567890123456789012', SEQ = '5678901234567890123', SENT = '6789012345678901234'

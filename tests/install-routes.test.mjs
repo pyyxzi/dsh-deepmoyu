@@ -82,7 +82,11 @@ test('legacy Python/Pillow cannot report ready and installation backs it up befo
   const backup = readdirSync(f.home).find(name => name.startsWith('.venv.backup-'))
   assert.ok(backup); assert.equal(readFileSync(join(f.home, backup, 'old-sentinel'), 'utf8'), 'keep this environment')
   assert.equal(existsSync(join(f.venv, 'old-sentinel')), false)
-  assert.ok(f.calls.filter(call => call.args.includes('install')).every(call => call.args.includes('--require-hashes')))
+  const installs = f.calls.filter(call => call.args.includes('install'))
+  assert.ok(installs.length > 0)
+  assert.ok(installs.every(call => call.args.includes('--require-hashes') && call.args.at(-1).endsWith(join('vendor', 'bilibili-mcp', 'requirements.txt'))))
+  for (const script of ['mcp_server.py', 'runtime_guard.py']) assert.ok(existsSync(join(f.home, script)))
+  assert.ok(existsSync(join(f.home, 'pv.py')))
   assert.equal(JSON.parse(readFileSync(join(f.home, 'config.json'), 'utf8')).pythonPath, environmentPython(f.venv))
 }))
 

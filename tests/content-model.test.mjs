@@ -57,6 +57,22 @@ test('content requests use the real DSH system field and account only the final 
   assert.deepEqual(entry.tokens, usage[0])
 })
 
+test('learning failures keep safe status and cause, including truncation and unusable output', async t => {
+  for (const [reason, code, description] of [
+    [{ kind: 'max-tokens' }, 'CONTENT_TRUNCATED', /截断/],
+    [{ kind: 'stop' }, 'CONTENT_EMPTY', /没有返回/],
+    [{ kind: 'error', failure: { message: 'private', statusCode: 401 } }, 'AUTH', /401/],
+    [{ kind: 'error', failure: { message: 'private', code: 'model_not_found', statusCode: 404 } }, 'MODEL_NOT_FOUND', /404/],
+    [{ kind: 'error', failure: { message: 'private', code: 'invalid_request_error', status: 400 } }, 'INVALID_REQUEST', /请求参数/],
+  ]) {
+    const failures = []
+    const f = fixture(t, async config => ({ config, async *stream() { yield { type: 'finish', reason } } }), { onError: error => failures.push(error) })
+    await assert.rejects(f.model.complete(request({ task: 'learning-extract' })), error => error.code === code)
+    assert.match(failures[0].message, description)
+    assert.doesNotMatch(JSON.stringify(failures), /private/)
+  }
+})
+
 test('cancelling a delayed prepare never starts the stream when the provider later resolves', async t => {
   const started = deferred(), ready = deferred(), abort = new AbortController()
   let streams = 0, reported = 0

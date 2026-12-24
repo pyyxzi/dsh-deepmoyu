@@ -27,12 +27,23 @@ await F.change(input(),'');await F.click(save());check(posts().at(-1).body.dmUid
 F.data.status.config.dmUid=1234567890;await remount();
 check(input().value==='1234567890','Legacy safe-integer configuration remains editable');
 await F.click(save());check(posts().at(-1).body.dmUid==='1234567890','Legacy safe integer saves as exact decimal string');
+const toggle=label=>document.querySelector('button[data-bd-sw][aria-label="'+label+'"]');
+for(const [key,label] of [['sendReview','发送前审核'],['autoComment','自动评论视频'],['replyToComments','自动回复评论'],['autoMoment','自动发布动态'],['autoReplyDm','自动回复私信']]){
+  const el=toggle(label);check(el&&!el.disabled,label+' editable with the packaged connector');
+  await F.click(el);const changed=F.requests.filter(r=>r.method==='POST'&&r.path.endsWith('/config')).at(-1).body;
+  check(changed[key]===true&&Object.keys(changed).length===1,label+' changes only the selected permission');
+  await F.click(toggle(label));check(F.data.status.config[key]===false,label+' can be disabled again');
+}
+await F.change(document.querySelector('[aria-label="投递方式"]'),'only');
+check(document.body.textContent.includes('投递方式或收件人尚未保存'),'Draft distinguished from saved permission');
+await F.click(save());check(document.body.textContent.includes('当前为「仅私信」'),'Private-only conflict visible even without an active comment switch');
 check(!F.requests.some(row=>row.path.endsWith('/send-review')&&row.method==='POST'),'UID form never sends account content');
 check(F.unknownRequests.length===0,'All form requests use declared fixture routes');
 F.finish({ok:true,checks,requests:posts(),errors:F.errors});
 `
 async function main() {
   const data = demoData()
+  data.status.health={platform:{read:true,write:true},paused:true,storage:{level:'ok'}}
   Object.assign(data.status.config, { dmMode: 'both', dmUid: '9876543210987654321' })
   const browser = await openChrome({ output })
   try {

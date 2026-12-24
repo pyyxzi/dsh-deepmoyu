@@ -54,6 +54,7 @@ test('preflight failures retry but an uncertain submission cannot be silently re
   store.transition(target, 'send_unknown', { now: 32000 })
   assert.equal(store.due({ now: 99999999 }).length, 0)
   assert.equal(store.transition(target, 'ready').reason, 'reconciliation_required')
+  assert.equal(store.transition(target, 'attention', { reason: 'pending_review' }).reason, 'reconciliation_required')
   store.ingest('dm', { items: [incoming()] })
   assert.equal(store.get(target).reason, 'send_unknown')
   store.transition(target, 'sent', { receipt: 'platform-confirmed' })
@@ -99,7 +100,7 @@ test('corrupted inbox files fail closed and preserve the original bytes', () => 
 }))
 
 test('video notifications and explicit dynamic routing share one target without merging different dynamics', () => fixture(store => {
-  store.ingest('received', { items: [{ bvid: 'BV1234567890', rpid: '777', said: '评论' }] })
+  store.ingest('received', { items: [{ bvid: 'BV1234567890', rpid: '777', said: '评论', time: 1 }] })
   store.ingest('opus', { items: [{ opus_id: '11', rpid: '777', said: '评论' }] })
   assert.equal(store.summary().total, 1)
   assert.equal(store.get({ kind: 'video', rpid: '777' }).target.kind, 'opus')
@@ -140,8 +141,8 @@ test('group submission validates every lease atomically and rejects expired gene
 }))
 
 test('old separately stored video/opus duplicates cannot acquire competing leases', () => fixture((store, dir) => {
-  const a = normalizeInboxItem('video', { bvid: 'BV1234567890', rpid: '777', said: '评论' })
-  const b = normalizeInboxItem('opus', { opus_id: '11', rpid: '777', said: '评论' })
+  const a = normalizeInboxItem('video', { bvid: 'BV1234567890', rpid: '777', said: '评论', time: 1 })
+  const b = normalizeInboxItem('opus', { opus_id: '11', rpid: '777', said: '评论', time: 1 })
   const decorate = row => ({ ...row, discoveredAt: new Date(0).toISOString(), history: [], attempts: 0 })
   writeFileSync(store.file, JSON.stringify({ schema: 1, revision: 0, sources: {}, items: { [a.id]: decorate(a), [b.id]: decorate(b) } }))
   const claim = store.claim(a.id, { now: 1000 })
@@ -157,7 +158,7 @@ for (const state of ['send_unknown', 'pending_review', 'sending', 'lease', 'retr
     const decorate = row => ({ ...row, discoveredAt: new Date(0).toISOString(), history: [], attempts: 0 })
     const video = decorate(normalizeInboxItem('video', { bvid: 'BV1234567890', rpid: '1', text: '旧通知', time: 1 }))
     const opus = decorate(normalizeInboxItem('opus', { opus_id: '11', rpid: '1', text: '同一评论', time: 1 }))
-    const other = decorate(normalizeInboxItem('video', { bvid: 'BV1234567890', rpid: '2', text: '独立评论', time: 2 }))
+    const other = decorate(normalizeInboxItem('video', { bvid: 'BV1234567890', rpid: '2', text: '独立评论', time: 1 }))
     if (state === 'send_unknown' || state === 'pending_review') { opus.state = 'needs_attention'; opus.reason = state }
     else if (state === 'lease') opus.leaseUntil = new Date(2000).toISOString()
     else if (state === 'retry_wait') { opus.state = state; opus.nextAttemptAt = new Date(2000).toISOString() }
@@ -179,3 +180,157 @@ for (const state of ['send_unknown', 'pending_review', 'sending', 'lease', 'retr
     }
   }))
 }
+
+test('public age uses original source seconds and rolls over without changing records or a cached summary', () => fixture((_, dir) => {
+  let at = 1_800_000_000_000
+  const store = createInboxStore(dir, { now: () => at }), week = 7 * 86400
+  const items = [at / 1000, at / 1000 - week, at / 1000 - week - 1, undefined, 0, at / 1000 + 300, at, true]
+    .map((time, i) => ({ time, rpid: String(i + 1), bvid: 'BV1234567890', said: '公开内容' }))
+  store.ingest('video', { items })
+  const snapshot = store.summary()
+  assert.equal(snapshot.pending, 8)
+  assert.equal(snapshot.recent, 2)
+  assert.equal(snapshot.archived, 6)
+  assert.equal(snapshot.retry, 0)
+  assert.deepEqual(store.due().map(item => item.target.rpid), ['2', '1'])
+  assert.equal(store.list({ view: 'archived' }).total, 6)
+  assert.equal(store.list({ view: 'recent' }).total, 2)
+  assert.equal(store.list().total, 8)
+  assert.equal(store.claim('comment:3'), null)
+  const claim = store.claim('comment:2')
+  assert.ok(claim.token)
+  const before = store.summary()
+  at += 1
+  assert.equal(store.beginSubmission([claim]).reason, 'historical')
+  const after = store.summary()
+  assert.equal(after.recent, 1)
+  assert.equal(after.archived, 7)
+  assert.equal(after.revision, before.revision)
+  assert.equal(store.get('comment:2').state, 'ready')
+  store.transition('comment:1', 'preflight_failed')
+  assert.equal(store.summary().retry, 1)
+  assert.equal(store.summary().recent, 0)
+  at += 8 * 86400000
+  assert.equal(store.due().length, 0)
+}))
+
+test('manually paged history is read-only even after publication of the same message on the head page', () => fixture((store, dir) => {
+  const items = [{ bvid: 'BV1234567890', rpid: '5', time: Math.floor(Date.now() / 1000) }]
+  store.ingest('video', { items }, { history: true })
+  createInboxStore(dir).ingest('video', { items })
+  assert.equal(store.summary().archived, 1)
+  assert.equal(store.due().length, 0)
+  assert.equal(store.claim('comment:5'), null)
+  store.ingest('video', { items: [{ ...items[0], already_replied: true, receipt: 'proof' }] })
+  assert.equal(store.get('comment:5').receipt, 'proof')
+  assert.equal(store.summary().archived, 0)
+}))
+
+test('actual public age distribution partitions the dashboard without deleting existing rows', () => fixture((_, dir) => {
+  const now = 1_800_000_000_000, store = createInboxStore(dir, { now: () => now })
+  const items = Array.from({ length: 1361 }, (_, i) => ({ bvid: 'BV1234567890', rpid: String(i + 1),
+    time: now / 1000 - (i < 1318 ? 31 : i < 1357 ? 8 : 2) * 86400, text: '测试评论' }))
+  store.ingest('video', { items }, { preview: false })
+  const summary = store.summary()
+  assert.deepEqual([summary.recent, summary.archived, summary.pending], [4, 1357, 1361])
+  assert.equal(store.list({ view: 'recent' }).total, 4)
+  assert.equal(store.due().length, 4)
+  assert.equal(store.list().items[0].target.rpid, '1358')
+  assert.equal(store.get('comment:1').state, 'ready')
+}))
+
+test('repeated pages do not rewrite the durable book, alias and checkpoint updates invalidate displays', () => fixture((store, dir) => {
+  const page = { items: [{ bvid: 'BV1234567890', rpid: '5', time: Math.floor(Date.now() / 1000) }], next_cursor: 'a', has_more: true }
+  const first = store.ingest('video', page, { now: 1000 })
+  const original = readFileSync(store.file)
+  for (let i = 0; i < 10; i++) {
+    const repeated = store.ingest('video', page, { now: 2000 + i, preview: false })
+    assert.deepEqual(repeated, { added: 0, updated: 0, revision: first.revision })
+  }
+  assert.deepEqual(readFileSync(store.file), original)
+  const view = store.summary()
+  view.sources.video.cursor = 'poison'; view.counts.ready = 56
+  assert.equal(store.summary().sources.video.cursor, 'a')
+  assert.equal(store.summary().counts.ready, 1)
+  const other = createInboxStore(dir)
+  other.ingest('video', { ...page, next_cursor: 'b', partial_errors: [{ code: 'temporary' }] })
+  assert.equal(store.summary().sources.video.cursor, 'a')
+  other.ingest('video', { ...page, next_cursor: 'b' })
+  assert.equal(store.summary().sources.video.cursor, 'b')
+  other.transition('comment:5', 'sent', { receipt: 'verified' })
+  assert.equal(store.summary().counts.sent, 1)
+  assert.equal(store.summary().pending, 0)
+}))
+
+test('enabled channels are selected before limiting, invalid data cannot advance a receipt', () => fixture(store => {
+  store.ingest('dm', { items: Array.from({ length: 110 }, (_, i) => incoming(i + 1)) })
+  const items = [{ bvid: 'BV1234567890', rpid: '5', time: Math.floor(Date.now() / 1000) }]
+  store.ingest('video', { items })
+  store.ingest('video', { ok: false, items: [{ ...items[0], already_replied: true }] })
+  assert.equal(store.due({ limit: 1, allow: kind => kind === 'video' })[0].id, 'comment:5')
+}))
+
+test('a displayed page cannot poison a later page, change its clock or mask another process', () => fixture((store, dir) => {
+  const items = Array.from({ length: 4 }, (_, seq) => ({ time: 123, rpid: String(seq + 1), bvid: 'BV1234567890', text: 'stable' }))
+  store.ingest('video', { items })
+  const opts = { now: 123_000, view: 'recent', limit: 2, states: ['ready'] }
+  const page = store.list(opts)
+  assert.equal(page.total, 4)
+  page.items[0].target.rpid = 'poison'
+  page.items.length = 0
+  assert.equal(store.list(opts).items[0].target.rpid, '1')
+  assert.equal(store.list({ ...opts, cursor: '2' }).items[0].target.rpid, '3')
+  assert.equal(store.list({ ...opts, now: 123_000 + 7 * 86400000 + 1 }).total, 0)
+  assert.equal(store.list({ ...opts, now: 122_999 }).total, 0)
+  assert.equal(store.list(opts).total, 4)
+  const other = createInboxStore(dir)
+  other.transition('comment:1', 'sent', { now: 123_000, receipt: 'confirmed' })
+  assert.equal(store.list(opts).total, 3)
+  assert.equal(store.list({ ...opts, states: ['sent'] }).items[0].receipt, 'confirmed')
+}))
+
+test('repeat detection includes checkpoint changes and cannot eclipse writes, corruption or confirmed replies', () => fixture((store, dir) => {
+  const row = { time: 123, rpid: '77', bvid: 'BV1234567890', text: 'stable' }
+  const opts = { preview: false, now: 128_000 }
+  const same = () => store.ingest('video', { items: [row] }, opts)
+  const first = same()
+  for (let i = 0; i < 5; i++) assert.equal(same().revision, first.revision)
+  createInboxStore(dir).ingest('received', { items: [row] }, opts)
+  const second = same()
+  assert.ok(second.revision > first.revision)
+  assert.equal(same().revision, second.revision)
+  row.already_replied = true
+  row.receipt = 'arrived'
+  assert.equal(same().updated, 1)
+  assert.equal(store.get('comment:77').receipt, row.receipt)
+  const changed = store.ingest('video', { items: [row], next_cursor: 'updated', has_more: true }, opts)
+  assert.equal(same().revision, changed.revision + 1)
+  same()
+  writeFileSync(store.file, '{broken')
+  assert.throws(same)
+  assert.throws(() => store.list())
+  assert.equal(readFileSync(store.file, 'utf8'), '{broken')
+}))
+
+test('large inbox dispatcher serializes requests, respects external writes and rejects work after disposal', async t => {
+  const { createInboxDispatcher } = await import('../lib/inbox.mjs')
+  const dir = mkdtempSync(join(tmpdir(), 'deepmoyu-inbox-worker-'))
+  const store = createInboxStore(dir), io = createInboxDispatcher(store, { threshold: 0, idleMs: 30 })
+  t.after(async () => { await io.dispose(); rmSync(dir, { recursive: true, force: true }) })
+  const now = 1_800_000_000_000
+  const items = [1, 2, 3].map(n => ({ time: now / 1000 - n, rpid: String(n), bvid: 'BV1234567890', text: 'comment' }))
+  const [first, second] = await Promise.all([io.ingest('video', { items }, { now, preview: false }), io.list({ now, view: 'recent' })])
+  assert.equal(first.added, 3)
+  assert.equal(second.total, 3)
+  assert.equal(second.revision, first.revision)
+  assert.equal((await io.due({ now, limit: 1 }))[0].id, 'comment:3')
+  assert.deepEqual(await io.due({ now, allow: channel => channel === 'dm' }), [])
+  store.transition('comment:3', 'sent', { receipt: 'ok', now })
+  assert.equal((await io.due({ now, limit: 1 }))[0].id, 'comment:2')
+  await assert.rejects(io.ingest('illegal', {}), /INBOX_SOURCE_INVALID/)
+  assert.equal((await io.list({ now, states: ['sent'] })).total, 1)
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal((await io.list({ now })).total, 3)
+  await io.dispose()
+  await assert.rejects(io.list(), /INBOX_DISPOSED/)
+})

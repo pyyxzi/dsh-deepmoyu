@@ -2186,7 +2186,7 @@ def cover_key(shot):
 
 
 def load_cover(url: str, cache_dir: Path, key: str):
-    """下载 B站封面（带 UA），失败返回 None。"""
+    """只用本地已有的封面缓存，未命中时使用渲染器的原生占位画面。"""
     if not url:
         return None
     dst = cache_dir / f"{key}.jpg"
@@ -2196,23 +2196,7 @@ def load_cover(url: str, cache_dir: Path, key: str):
                 return im.convert("RGB")
         except Exception:
             pass
-    try:
-        import urllib.request
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-            "Referer": "https://www.bilibili.com/",
-        })
-        # ⭐ 2026-10-26：urlopen 的 response 用 with 关掉 —— 异常路径以前会漏连接句柄
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            raw = resp.read()
-        if len(raw) < 1500:
-            return None
-        dst.write_bytes(raw)
-        with Image.open(dst) as im:
-            return im.convert("RGB")
-    except Exception as e:
-        print(f"  ! 封面取不到（{key}: {type(e).__name__}）", flush=True)
-        return None
+    return None
 
 
 def audio_cache_key(text, voice, engine):
@@ -2483,12 +2467,7 @@ def build(plan: dict, out_path: Path, work: Path, fps=FPS, scale=1.0, still=None
         "_cover_cache": {},
     }
     dialogue_plan = plan.get("schema") == "dafeiyu-dialogue-v1"
-    # ⭐ 2026-10-26：封面从串行改 4 线程并发下载 —— 每张封面是独立的 B 站 CDN
-    #   请求，串行时 N 张 = N×RTT 干等。load_cover 自带磁盘缓存 + 15s 超时 +
-    #   「异常吞掉返回 None」的语义，这里只改调度、不改下载本身；结果仍按
-    #   cover_key（bvid/URL 哈希）收进 _cover_cache，渲染侧取图逻辑零变化。
-    #   同 key 先去重再提交：两个线程同时写同一个 x.jpg 会互相踩（旧串行版
-    #   语义是“后面的覆盖前面的”，去重保第一个即等价）。
+    # 只读本地封面缓存，缺少素材时走默认画面。
     cover_jobs = {}
     for sh in shots:
         if sh.get("kind") == "video" and sh.get("cover"):

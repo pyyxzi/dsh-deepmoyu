@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events'
 import { isDeepStrictEqual } from 'node:util'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { McpClient } from '../lib/mcp.mjs'
 import { MAX_CONSECUTIVE_TRUNCATIONS, sessionContinuationDecision } from '../lib/session-continuation.mjs'
 

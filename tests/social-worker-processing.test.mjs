@@ -20,7 +20,7 @@ async function fixture(run, options = {}) {
   let worker
   const context = { inbox, calls, modelCalls, advance: ms => { at += ms }, setConfig: patch => { cfg = { ...cfg, ...patch } },
     setSend: fn => { send = fn }, setReply: fn => { reply = fn }, setThread: fn => { thread = fn },
-    tick: () => worker.tick(), snapshot: () => worker.snapshot(), dispose: () => worker.dispose(), cancelCurrent: () => worker.cancelCurrent(),
+    tick: options => worker.tick(options), snapshot: () => worker.snapshot(), dispose: () => worker.dispose(), cancelCurrent: () => worker.cancelCurrent(),
     state: () => JSON.parse(readFileSync(join(dir, 'social-worker.json'), 'utf8')) }
   worker = createSocialWorker({ stateDir: dir, inbox, now: () => at, getConfig: () => cfg,
     invoke: async (name, args, signal) => {
@@ -141,6 +141,18 @@ test('transport throws after submission are uncertain, while generation errors s
   assert.equal(f.inbox.get(target(3)).reason, 'send_unknown')
 }))
 
+for (const [label, receipt] of [['missing', undefined], ['malformed', {}], ['unclassified', { ok: false, error: 'timeout' }]]) {
+  test(label + ' post-dispatch receipt requires reconciliation, including after a forced tick', () => fixture(async f => {
+    f.setSend(async () => receipt)
+    await f.tick()
+    assert.equal(f.inbox.get(target(3)).reason, 'send_unknown')
+    assert.equal(f.inbox.summary().attention, 1)
+    f.advance(3600000)
+    await f.tick({ force: true })
+    assert.equal(sends(f).length, 1)
+  }))
+}
+
 test('generation errors release leases and retry without sending', () => fixture(async f => {
   f.setReply(async () => { throw Error('synthetic generation failure') })
   await f.tick()
@@ -207,4 +219,34 @@ test('revoking the master switch during generation prevents sending', () => fixt
   await f.tick()
   assert.equal(sends(f).length, 0)
   assert.equal(f.inbox.get(target(3)).state, 'retry_wait')
+}))
+
+test('an unknown generation error pauses polling until explicit retry', () => fixture(async f => {
+  f.setReply(async () => { throw Object.assign(new Error('sensitive detail'), { code: 'UNKNOWN' }) })
+  assert.equal((await f.tick()).blocked, true)
+  const calls = f.calls.length
+  assert.equal(f.snapshot().blocked, true)
+  assert.ok(!JSON.stringify(f.state()).includes('sensitive detail'))
+  f.advance(3600000)
+  assert.equal((await f.tick()).reason, 'blocked')
+  assert.equal(f.calls.length, calls)
+  f.setReply(async () => '{"reply":"已恢复。"}')
+  await f.tick({ force: true })
+  assert.equal(f.snapshot().blocked, false)
+  assert.equal(sends(f).length, 1)
+}))
+
+test('known timeouts back off at most three times and release each failed attempt', () => fixture(async f => {
+  f.setReply(async () => { throw Object.assign(new Error('synthetic'), { code: 'TIMEOUT' }) })
+  for (const delay of [30000, 120000, 600000]) {
+    assert.equal((await f.tick()).blocked, false)
+    assert.equal(f.inbox.get(target(3)).lease, undefined)
+    assert.equal((await f.tick()).reason, 'backoff')
+    f.advance(delay)
+  }
+  assert.equal((await f.tick()).blocked, true)
+  f.advance(3600000)
+  assert.equal((await f.tick()).reason, 'blocked')
+  assert.equal(f.modelCalls.length, 4)
+  assert.equal(f.inbox.get(target(3)).retryFailures, 4)
 }))

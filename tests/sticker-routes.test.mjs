@@ -16,7 +16,7 @@ const png = VALID_PNG
 const gif = Buffer.from('R0lGODdhAgACAIEAAP8gQAAAAAAAAAAAACwAAAAAAgACAAAIBgABCAQQEAA7', 'base64')
 writeFileSync(join(builtin, '贴贴.png'), png)
 const priorBuiltin = process.env.DAFEIYU_STICKER_DIR; process.env.DAFEIYU_STICKER_DIR = builtin
-const { apply } = await import('../index.js')
+const { apply } = await import('./helpers/simulated-host.mjs')
 const { McpClient } = await import('../lib/mcp.mjs')
 
 test('gallery HTTP is safe and on demand; real reply wrapper auto-selects only eligible authorized new comments', async () => {

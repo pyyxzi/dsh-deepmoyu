@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createDailyJournalService, journalDueDates } from '../lib/daily-journal.mjs'
@@ -53,26 +53,82 @@ test('journal is an idempotent cited reading diary, preserves user notes, and do
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('23:30 finalization and restart catch-up create honest empty-day pages without model calls', async () => {
+test('empty days do not create automatic pages or notifications and explicit local pages still preserve handwritten text', async () => {
   const dir = fixture()
   let at = Date.parse('2026-12-01T15:29:00Z')
   try {
-    const options = { stateDir: dir, now: () => at, complete: async () => { throw new Error('must not call empty day') } }
+    const events = [], calls = []
+    const options = { stateDir: dir, now: () => at, complete: async request => { calls.push(request) }, onEvent: e => events.push(e) }
     const first = createDailyJournalService(options)
     assert.equal((await first.tick()).reason, 'not-due')
+    at += 60_000
+    assert.equal((await first.tick()).reason, 'not-due')
+    assert.deepEqual(readdirSync(dir), [])
     first.dispose()
+    mkdirSync(join(dir, 'out'))
+    writeFileSync(join(dir, 'out', '2026-12-01.md'), '我手写的一段观察。')
+    mkdirSync(join(dir, 'journals'))
+    writeFileSync(join(dir, 'journals', 'index.json'), JSON.stringify({ firstDay: '2001-01-01', days: { '2026-12-01': {} } }))
     at = Date.parse('2026-12-03T00:00:00Z')
     const restarted = createDailyJournalService(options)
-    const result = await restarted.tick()
-    assert.equal(result.day, '2026-12-01')
-    assert.equal(result.finalized, true)
-    assert.match(readFileSync(result.path, 'utf8'), /没有留下可核实/)
-    assert.equal((await restarted.tick()).day, '2026-12-02')
     assert.equal((await restarted.tick()).reason, 'not-due')
-    const due = journalDueDates({ firstDay: '2026-12-03', now: Date.parse('2026-12-03T15:30:00Z') })
+    assert.equal(existsSync(join(dir, 'out', '2026-12-02.md')), false)
+    assert.equal(readFileSync(join(dir, 'out', '2026-12-01.md'), 'utf8'), '我手写的一段观察。')
+    const result = await restarted.tick({ day: '2026-12-01', force: true })
+    assert.match(readFileSync(result.path, 'utf8'), /我手写的一段观察。[^]*没有留下可核实/)
+    assert.equal(calls.length, 0)
+    assert.deepEqual(events, [])
+    const due = journalDueDates({ days: { '2026-12-01': {}, '2026-12-03': { revision: 1 } }, now: Date.parse('2026-12-03T15:30:00Z') })
     assert.deepEqual(due, ['2026-12-03'])
     restarted.dispose()
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('restart skips calendar gaps and finalizes a day with evidence and no model budget while its circuit is open', async () => {
+  const dir = fixture(), at = Date.parse('2026-12-02T03:00:00Z'), events = []
+  const first = createDailyJournalService({ stateDir: dir, now: () => at })
+  first.observe(subtitle(at)); first.dispose()
+  const journal = createDailyJournalService({ stateDir: dir, now: () => at + 90 * 86400000, canProcess: () => false,
+    complete: async () => { throw new Error('should not dispatch') }, onEvent: event => events.push(event) })
+  try {
+    const result = await journal.tick()
+    assert.equal(result.day, '2026-12-02')
+    assert.equal(result.finalized, true)
+    assert.equal(result.fallback, true)
+    assert.equal(journal.snapshot(result.day).calls, 0)
+    assert.equal(journal.snapshot(result.day).reservedTokens, 0)
+    assert.equal((await journal.tick()).reason, 'not-due')
+    assert.deepEqual(readdirSync(join(dir, 'out')), ['2026-12-02.md'])
+    assert.equal(events.length, 1)
+  } finally { journal.dispose(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('cancelling a journal cancels only the current generation and prevents late fallback or model writes', async () => {
+  const dir = fixture(), at = Date.parse('2026-12-02T03:00:00Z'), events = []
+  let signal, release, enabled = true
+  const service = createDailyJournalService({ stateDir: dir, now: () => at, onEvent: event => events.push(event),
+    getConfig: () => ({ journalEnabled: enabled }), complete: async request => {
+      signal = request.signal
+      if (!release) await new Promise(resolve => { release = resolve })
+      const row = JSON.parse(request.prompt.split('\n').at(-1)).evidence[0]
+      return JSON.stringify({ entries: [{ evidenceId: row.id, thought: '一格格记录，拼出运动的轨迹。' }] })
+    } })
+  try {
+    enabled = false
+    assert.deepEqual(service.observe(subtitle(at)), [])
+    assert.deepEqual(readdirSync(dir), [])
+    enabled = true
+    service.observe(subtitle(at))
+    const pending = service.tick()
+    service.cancelCurrent()
+    assert.equal(signal.aborted, true)
+    assert.equal((await pending).reason, 'cancelled')
+    release(); await new Promise(resolve => setImmediate(resolve))
+    assert.equal(service.snapshot().exists, false)
+    assert.equal(events.length, 0)
+    assert.equal((await service.tick({ force: true })).modelGenerated, true)
+    assert.equal(events.length, 1)
+  } finally { release?.(); service.dispose(); rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('model failure keeps grounded notes and cancellation promptly stops a hung model', async () => {

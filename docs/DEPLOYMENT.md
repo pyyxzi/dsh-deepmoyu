@@ -1,5 +1,7 @@
 # 部署指南
 
+> 本地共读无需登录。若使用 B 站功能，请先核对平台许可、账号和[数据流向](PRIVACY.md)。从旧版升级时，请在恢复联机前检查原有计划、收件设置和各项发送权限。
+
 ## 安装前
 
 确认 DSH 已能独立启动、模型可用，并确定要安装的 profile。下面使用 `web`，其他 profile 应替换名称。DSH 桌面版如果没有将 `dsh` 加入 PATH，应使用该安装提供的 CLI 启动方式；不要猜测另一份安装的位置。
@@ -24,15 +26,15 @@ dsh plugin --profile web add dsh-deepmoyu
 下载维护者发布的 `.tgz` 和 `SHA256SUMS`，核对 SHA-256。PowerShell 可使用：
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\dsh-deepmoyu-2.4.2.tgz
-dsh plugin --profile web add "C:\Downloads\dsh-deepmoyu-2.4.2.tgz"
+Get-FileHash -Algorithm SHA256 .\dsh-deepmoyu-4.2.0.tgz
+dsh plugin --profile web add "C:\Downloads\dsh-deepmoyu-4.2.0.tgz"
 ```
 
 Linux/macOS 可使用：
 
 ```sh
-shasum -a 256 dsh-deepmoyu-2.4.2.tgz
-dsh plugin --profile web add "/absolute/path/dsh-deepmoyu-2.4.2.tgz"
+shasum -a 256 dsh-deepmoyu-4.2.0.tgz
+dsh plugin --profile web add "/absolute/path/dsh-deepmoyu-4.2.0.tgz"
 ```
 
 离线只有插件 tarball 仍不一定足够：首次安装需要解析其 npm 依赖，主 Python 工具链还需下载依赖。完全离线部署需预先准备对应平台的依赖缓存；项目不宣称一个 tarball 即覆盖全部离线依赖。
@@ -64,10 +66,10 @@ dsh plugin --profile web add "link:$(pwd)"
 
 1. 完全退出并重开 DSH，启动相同 profile。
 2. 单击桌宠 → 工作台 → 偏好与设置 → 账号与环境。
-3. 安装主依赖；插件使用独立 Python 环境，不写入宿主包目录。需要本地转写时另装可选依赖。
-4. 扫码登录并执行连接检查。
-5. 在运行方式中配置会话/后台各自的模型、时长和预算。
-6. 如需发送，单独启用相应权限；需要人工决定时同时开启发送前审核。
+3. 如需联机，请先确认权限范围，再检查主依赖。仅装过媒体依赖的环境需要补齐主依赖。插件使用独立 Python 环境，需要本地转写时另装可选依赖。
+4. 核对联机设置后扫码登录，执行连接检查。旧账号仍有登录状态时，先确认账号正确。
+5. 在「运行方式」配置会话和后台各自的模型、时长和预算。可在「记忆与素材 → 学习与记忆」单独选择学习模型。
+6. 如需逐条确认发送，先开启「发送前审核」。在「互动与投递」仅启用所需权限。私信投递需填写收件 UID 并保存。自动回复私信另有开关。
 
 普通对话不需要选择此模式，也不会获得角色工具。仅选中鲸鱼摸鱼模式不会自动开始浏览。
 
@@ -95,6 +97,8 @@ dsh plugin --profile web remove dsh-deepmoyu
 | 菜单可见但接口 404 | 当前进程是否完全重启、包目录是否指向预期版本 |
 | 角色工具不可用 | `toolScope` 诊断与宿主会话作用域能力 |
 | 新会话创建失败 | 来源工作区、来源权限和所选模型是否有效 |
+| 学习失败或未知异常 | 检查学习模型、DSH 线路可用性、预算和独立任务暂停状态。未知异常需核对相应时间的服务日志 |
+| 评论或投递没发出 | 核对联机、账号、通道权限、投递方式和审核队列。查看冷却或额度提示，结果不明先核对平台记录 |
 | Python 安装失败 | 安装日志、Python/uv 路径、下载源与完整性校验 |
 | 视频失败 | 制作会话终态、独立任务日志、字体、配音和音视频校验 |
 | 已开始但显示未计量 | 模型服务是否提供可信 usage；不要将缺失数据改为 0 |

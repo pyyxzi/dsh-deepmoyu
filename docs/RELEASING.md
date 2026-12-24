@@ -1,12 +1,14 @@
 # 发布指南
 
+> 4.2 恢复按设置联机。发布前请核对[隐私说明](PRIVACY.md)与[试用验收](PILOT.md)。确认安装包包含第三方 MCP 服务、发送守卫、依赖清单和许可证。检查上游依赖的安全公告，保留未解决问题的记录。
+
 源码、npm 包、GitHub Release 和插件市场条目是四个独立产物。本项目的构建命令不自动推送、发布 npm、创建 Release 或提交市场 PR。
 
 ## 1. 准备源码
 
 Git clone 已包含仓库元数据；从完整源码 ZIP 解压后，部署与一般测试可以直接运行，重新执行发布检查/打包前应在该源码根执行 `git init`，建立受控文件清单即可，不要求提交或设置远程仓库。归档故意不分发维护者的 `.git` 和认证信息。
 
-- 更新 `package.json`、锁文件和 `CHANGELOG.md`，确认版本尚未被占用。
+- 更新 `package.json`、锁文件、`docs/tool-evidence.json` 和 `CHANGELOG.md`，确认版本尚未被占用。
 - 确认素材公开分发权限已记录在 [ASSETS.md](ASSETS.md) 与 `assets-permissions.json`。
 - 核对 README、部署指南、隐私、安全报告入口和可复跑测试命令。
 - 源码树不得包含运行数据、Cookie、模型密钥、`.npmrc` 或本机虚拟环境。

@@ -21,6 +21,8 @@ const cases = [
   { name: 'short-top', width: 1000, height: 460, position: { x: 6, y: 6 } },
   { name: 'narrow-bottom', width: 390, height: 760, position: { x: 'right', y: 'bottom' } },
   { name: 'narrow-short', width: 390, height: 480, position: { x: 6, y: 6 } },
+  { name: 'split-top', width: 320, height: 640, position: { x: 6, y: 6 } },
+  { name: 'split-centre', width: 320, height: 640, position: { x: 98, y: 260 } },
 ]
 fs.mkdirSync(OUTPUT, { recursive: true })
 let browser
@@ -32,6 +34,7 @@ let browser
     const file = path.join(OUTPUT, scenario.name + '.html')
     fs.writeFileSync(file, makeFixturePage({ clientSource: SOURCE, status, target: 'root', position: scenario.position }))
     await browser.size(scenario.width, scenario.height)
+    await browser.driver.send('Emulation.setEmulatedMedia', { features: [{name:'prefers-color-scheme', value:scenario.name.includes('top')?'dark':'light'}] })
     await browser.navigate(file)
     await browser.until(`window.__fixture&&document.querySelector('[data-bd-pet-fish]')`, scenario.name + ' pet')
     const metrics = await browser.driver.evaluate(`(async()=>{
@@ -64,6 +67,24 @@ let browser
         previews.push({key,rect:r,menuRect:mr,overlap});
       }
       check(F.requests.length===requests,'Hover performs no network requests');
+      const guide=menu().querySelector('[data-bd-menu-guide]'),summary=guide.querySelector('summary');
+      check(!guide.open,'Guide closed initially');await F.click(summary);await F.wait(70);
+      check(guide.open&&F.inView(F.rect(menu()))&&F.inView(F.rect(summary)),'Guide opens in viewport with heading visible');
+      check(menu().scrollWidth<=menu().clientWidth+1&&guide.querySelector('ul').scrollHeight<=guide.querySelector('ul').clientHeight+1,'Guide has one vertical scroll area and no horizontal overflow');
+      const lum=css=>css.match(/[0-9.]+/g).slice(0,3).map(v=>v/255).reduce((y,c,i)=>y+[.2126,.7152,.0722][i]*(c<=.04045?c/12.92:((c+.055)/1.055)**2.4),0);
+      for(const selector of ['summary','li','li b']){
+        const item=guide.querySelector(selector),fg=lum(getComputedStyle(item).color);let surface=item;
+        while(surface&&getComputedStyle(surface).backgroundColor==='rgba(0, 0, 0, 0)')surface=surface.parentElement;
+        const bg=lum(getComputedStyle(surface).backgroundColor),ratio=(Math.max(bg,fg)+.05)/(Math.min(bg,fg)+.05);
+        check(ratio>=4.5,'Guide contrast ratio '+selector+' '+ratio.toFixed(2));
+        check(parseFloat(getComputedStyle(item).fontSize)>=13,'Guide font size '+selector);
+      }
+      menu().scrollTop=menu().scrollHeight;check(F.inView(F.rect(guide.querySelector('li:last-child'))),'Guide can reach the last item');
+      await F.click(summary);menu().scrollTop=0;check(F.requests.length===requests,'Reading the guide performs no network requests');
+      await F.click(menu().querySelector('[data-bd-menu-key=status]'));await F.wait(320);
+      check(F.inView(F.rect(document.querySelector('[data-bd-pet-card]'))),'Status card stays in viewport');
+      window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await F.wait(40);
+      context();await F.waitFor(menu,'menu after status');await F.wait(320);
       const settings=menu().querySelector('[data-bd-menu-key=settings]');settings.blur();settings.focus();await F.wait(230);check(preview()?.dataset.bdPreview==='settings','Keyboard focus opens preview (active='+document.activeElement?.dataset.bdMenuKey+', preview='+preview()?.dataset.bdPreview+')');settings.blur();await F.wait(165);check(!preview(),'Keyboard blur closes preview');
       F.enter(settings);await F.wait(40);context();await F.wait(230);check(!menu()&&!preview(),'Closing menu cancels pending preview timer');
       context();await F.waitFor(menu,'reopen menu');context();await F.wait(40);check(!menu(),'Right click toggles closed');
@@ -77,6 +98,10 @@ let browser
     await browser.until(`document.querySelector('[data-bd-preview=settings]')`, 'screenshot preview')
     await browser.driver.evaluate('new Promise(r=>setTimeout(r,240))') /* 等入场动画（160ms）落定，别拍成半透明 */
     await browser.screenshot(path.join(OUTPUT, scenario.name + '.png'))
+    if (scenario.name==='narrow-bottom'||scenario.name==='bottom-right') {
+      await browser.driver.evaluate(`(async()=>{const F=window.__fixture,button=document.querySelector('[data-bd-menu-key=settings]');F.leave(button);await F.wait(180);await F.click(document.querySelector('[data-bd-menu-guide] summary'));await F.wait(120)})()`)
+      await browser.screenshot(path.join(OUTPUT, 'guide-' + scenario.name + '.png'))
+    }
     records.push({ name: scenario.name, ...metrics })
     console.log('PASS ' + scenario.name + ': menu ' + JSON.stringify(metrics.menu) + ', six previews within viewport, no hover requests')
   }

@@ -227,6 +227,7 @@ window.fetch=async(url,init)=>{const u=new URL(String(url),'http://fixture.local
  else if(key==='POST /pet/start')body={ok:true,started:true,tokenBudgetEnforcement:requestBody.mode==='background'?'advisory':'round-boundary'};
  else if(key==='POST /config'){
    Object.assign(DATA.status.config,requestBody);DATA.status.rev=String(DATA.status.rev||'fixture')+'c';
+   if('learnReviewModelId' in requestBody&&DATA.fixtures.autonomy?.learning)Object.assign(DATA.fixtures.autonomy.learning,{model:requestBody.learnReviewModelId||DATA.status.config.backgroundModelId,selectedModel:requestBody.learnReviewModelId,lastError:'',blocked:false});
    if('petShow' in requestBody)DATA.status.petShow=requestBody.petShow;
    if(DATA.fixtures.pv){for(const [configKey,pvKey] of [['videoModelId','modelId'],['pvAuto','auto'],['pvAt','at'],['pvVoice','voice']])if(configKey in requestBody)DATA.fixtures.pv[pvKey]=requestBody[configKey]}
    body={ok:true,config:{...DATA.status.config}};

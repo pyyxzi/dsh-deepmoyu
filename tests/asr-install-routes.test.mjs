@@ -5,7 +5,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, renameSync, symlinkSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { apply } from '../index.js'
+import { apply } from './helpers/simulated-host.mjs'
 import { environmentPython } from '../lib/python-env.mjs'
 
 const REQUIRED = ['faster_whisper', 'yt_dlp', 'ctranslate2', 'av']

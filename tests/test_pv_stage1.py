@@ -33,6 +33,14 @@ verifier = module("pv_verify")
 editorial = module("pv_editorial")
 
 
+class LocalCoverTests(unittest.TestCase):
+    def test_missing_cover_never_contacts_a_remote_source(self):
+        with tempfile.TemporaryDirectory() as temp, patch('urllib.request.urlopen') as remote:
+            self.assertIsNone(pv.load_cover('https://example.invalid/image', Path(temp), 'fixture'))
+            remote.assert_not_called()
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+
 def write_wave(path, amplitude=2400, duration=.7, rate=24000):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

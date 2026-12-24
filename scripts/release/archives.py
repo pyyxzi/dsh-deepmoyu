@@ -12,7 +12,8 @@ import uuid
 import zipfile
 
 
-PRIVATE_NAMES = {'.npmrc', 'bili_credential.json', 'config.json', 'state.json', 'feiyu.json',
+PRIVATE_NAMES = {'autonomy-control.json', 'autonomy-worker.json', 'social-worker.json', 'inbox.json', 'learning-pipeline.json', 'relationships.json', 'reply-history.json',
+                 '.npmrc', 'bili_credential.json', 'config.json', 'state.json', 'feiyu.json',
                  'token-ledger.json', 'activity.jsonl', 'pet-log.jsonl', 'soul.md', 'voice.md', 'seen.md',
                  'send-review.json', 'learn.json', 'jobs-tmp.json'}
 GENERATED = {'.git', 'node_modules', '__pycache__', '.pytest_cache', '.tmp', '.qa-output'}
@@ -58,7 +59,7 @@ def validate_path(value):
         raise ValueError(f'Generated directory in archive: {value}')
     if path.name in PRIVATE_NAMES or path.name == '.env' or path.name.startswith('.env.') and path.name != '.env.example':
         raise ValueError(f'Private runtime data in archive: {value}')
-    if path.suffix.lower() in {'.pyc', '.pyo', '.tgz', '.zip', '.key', '.pem'} or '.sqlite' in path.name:
+    if path.suffix.lower() in {'.pyc', '.pyo', '.gz', '.tgz', '.zip', '.key', '.pem'} or '.sqlite' in path.name:
         raise ValueError(f'Generated or credential file in archive: {value}')
 
 
